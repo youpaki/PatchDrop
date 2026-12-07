@@ -446,8 +446,10 @@ public:
         g.fillRoundedRectangle(rf.translated(0, 3), theme::radius);
         g.setColour((isSelected || isHovered) ? theme::cardHover : theme::card);
         g.fillRoundedRectangle(rf, theme::radius);
-        g.setColour(isSelected ? theme::accent.withAlpha(0.80f)
-                               : (isHovered ? theme::line : theme::lineSoft));
+        const auto nodeAccent = node.isFlNative ? theme::warning : theme::accent;
+        g.setColour(isSelected ? nodeAccent.withAlpha(0.85f)
+                               : (node.isFlNative ? theme::warning.withAlpha(0.55f)
+                                                  : (isHovered ? theme::line : theme::lineSoft)));
         g.drawRoundedRectangle(rf.reduced(0.5f), theme::radius, isSelected ? 1.5f : 1.0f);
         if (node.bypass)
         {
@@ -459,13 +461,23 @@ public:
         g.setFont(theme::font(14.0f, true));
         const auto name = node.desc.name.isNotEmpty() ? node.desc.name : "Plugin " + juce::String(node.id.uid);
         g.drawText(name, r.getX() + 14, r.getY() + 8, r.getWidth() - 58, 28, juce::Justification::centredLeft, true);
-        g.setColour(theme::muted);
-        g.setFont(theme::font(10.5f));
-        auto details = node.desc.manufacturerName.isNotEmpty()
-                           ? node.desc.manufacturerName
-                           : i18n::tr("Unknown developer", "Développeur inconnu");
-        details += "  /  " + node.desc.pluginFormatName;
-        g.drawText(details, r.getX() + 14, r.getBottom() - 30, r.getWidth() - 28, 20, juce::Justification::centredLeft, true);
+        if (node.isFlNative)
+        {
+            g.setColour(theme::warning);
+            g.setFont(theme::font(10.5f));
+            g.drawText(i18n::tr("FL Studio Only · Loads in FL", "FL Uniq. · Chargé dans FL"),
+                       r.getX() + 14, r.getBottom() - 30, r.getWidth() - 28, 20, juce::Justification::centredLeft, true);
+        }
+        else
+        {
+            g.setColour(theme::muted);
+            g.setFont(theme::font(10.5f));
+            auto details = node.desc.manufacturerName.isNotEmpty()
+                               ? node.desc.manufacturerName
+                               : i18n::tr("Unknown developer", "Développeur inconnu");
+            details += "  /  " + node.desc.pluginFormatName;
+            g.drawText(details, r.getX() + 14, r.getBottom() - 30, r.getWidth() - 28, 20, juce::Justification::centredLeft, true);
+        }
 
         drawIcon(g, Icon::power, powerRect(r).reduced(3), node.bypass ? theme::faint : theme::accent, 1.4f);
         for (bool output : { false, true })

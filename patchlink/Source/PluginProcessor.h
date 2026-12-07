@@ -23,6 +23,7 @@ public:
         int x = 0, y = 0;
         int order = 0;
         bool bypass = false;
+        bool isFlNative = false;
     };
 
     // AudioProcessor
@@ -64,6 +65,8 @@ public:
     void setNodeBypass(juce::AudioProcessorGraph::NodeID id, bool b);
     bool getNodeBypass(juce::AudioProcessorGraph::NodeID id);
     void setNodePosition(juce::AudioProcessorGraph::NodeID id, int x, int y);
+    bool isFlNativeNode(juce::AudioProcessorGraph::NodeID id) const;
+    juce::StringArray getLoadedFlNativeNames() const;
     void clearChain();
 
     // Manual connections (Full mode)

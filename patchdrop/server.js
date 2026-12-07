@@ -121,8 +121,9 @@ function saveDb() {
   let changed = false;
   for (const [code, p] of Object.entries(db.patches || {})) {
     const needPlugins = !Array.isArray(p.plugins) || p.plugins.includes('?');
+    const needFlMeta = !Array.isArray(p.flNativePlugins);
     const needMeta = !p.category || !CATEGORIES[p.category] || !Array.isArray(p.tags) || p.tags.length === 0;
-    if (!needPlugins && !needMeta) continue;
+    if (!needPlugins && !needFlMeta && !needMeta) continue;
     try {
       const doc = JSON.parse(fs.readFileSync(path.join(PATCHES, code + '.json'), 'utf8'));
       if (needPlugins) {
@@ -131,6 +132,11 @@ function saveDb() {
           p.plugins = next;
           changed = true;
         }
+      }
+      if (needFlMeta) {
+        p.flNativePlugins = flNativePluginNames(doc.patch);
+        p.hasFlNative = p.flNativePlugins.length > 0;
+        changed = true;
       }
       if (needMeta) {
         const meta = inferCategoryAndTags({
@@ -182,6 +188,26 @@ function pluginNames(patch) {
   try {
     const nodes = patch.nodes || [];
     return nodes.map((n) => (n && n.ids && (n.ids.name || n.ids.fileOrId)) || (n && (n.name || n.fileOrId)) || '?').filter(Boolean).slice(0, 12);
+  } catch { return []; }
+}
+function isFlNativeNode(node) {
+  const fmt = (node && node.ids && node.ids.format) || (node && node.format) || '';
+  return String(fmt).toUpperCase() === 'FLNATIVE';
+}
+function flNativePluginNames(patch) {
+  try {
+    const nodes = (patch && patch.nodes) || [];
+    const seen = new Set();
+    const out = [];
+    for (const n of nodes) {
+      if (!isFlNativeNode(n)) continue;
+      const name = (n && n.ids && (n.ids.name || n.ids.flPluginName || n.ids.fileOrId)) || (n && (n.name || n.fileOrId)) || '';
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
   } catch { return []; }
 }
 
@@ -390,15 +416,70 @@ function collectVst3Nodes(doc) {
   });
 }
 
+function collectFlExportNodes(doc) {
+  const patch = (doc && doc.patch) || {};
+  const rawNodes = Array.isArray(patch.nodes) ? patch.nodes.slice() : [];
+  rawNodes.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  return rawNodes.filter((n) => {
+    const fmt = String((n && n.ids && n.ids.format) || (n && n.format) || 'VST3').toUpperCase();
+    return fmt === 'VST3' || fmt === 'FLNATIVE';
+  });
+}
+
+function buildFlD4Buffer(node, slotIndex, mixerStyle) {
+  const ids = (node && node.ids) || {};
+  const d4B64 = String(ids.flD4Base64 || '');
+  let d4 = Buffer.alloc(52);
+  let hasSaved = false;
+  if (d4B64) {
+    try {
+      const dec = Buffer.from(d4B64, 'base64');
+      if (dec.length === 52) {
+        dec.copy(d4);
+        hasSaved = true;
+      }
+    } catch {}
+  }
+  const bypass = Boolean(node && node.bypass);
+  if (mixerStyle) {
+    d4.writeUInt32LE(11, 0);
+    d4.writeUInt32LE(slotIndex >>> 0, 4);
+    d4.writeUInt32LE(bypass ? 0 : 2, 8);
+    if (!hasSaved) d4.writeUInt32LE(320, 16);
+  } else {
+    if (!hasSaved || d4.readUInt32LE(0) === 0) d4.writeUInt32LE(1, 0);
+    d4.writeUInt32LE(bypass ? 0 : 2, 8);
+  }
+  return d4;
+}
+
 function buildFlStudioFstBuffer(doc) {
   const patch = (doc && doc.patch) || {};
-  const vstNodes = collectVst3Nodes(doc);
-  if (!vstNodes.length) return null;
+  const flNodes = collectFlExportNodes(doc);
+  if (!flNodes.length) return null;
 
-  if (vstNodes.length === 1) {
-    const info = resolveTuidEntry(vstNodes[0]);
+  if (flNodes.length === 1) {
+    const node = flNodes[0];
     const chunks = [];
     writeFlVar(chunks, 199, Buffer.from('20.8.4.2576\0', 'ascii'));
+    if (isFlNativeNode(node)) {
+      const ids = (node && node.ids) || {};
+      const flName = ids.flPluginName || ids.name || node.name || 'Fruity Wrapper';
+      const dispName = ids.name || node.name || flName;
+      chunks.push(Buffer.from([28, 1, 37, 1]));
+      writeFlUtf16(chunks, 201, flName);
+      writeFlVar(chunks, 212, buildFlD4Buffer(node, 0, false));
+      writeFlUtf16(chunks, 203, dispName);
+      const meta = Buffer.alloc(10);
+      meta[0] = 155; meta.writeUInt32LE(0, 1);
+      meta[5] = 128; meta.writeUInt32LE(0x00565148, 6);
+      chunks.push(meta);
+      const rawState = node.stateBase64 ? Buffer.from(node.stateBase64, 'base64') : Buffer.alloc(0);
+      writeFlVar(chunks, 213, rawState);
+      return finalizeFl(0x0030, 0x0002, 0x0030, chunks);
+    }
+
+    const info = resolveTuidEntry(node);
     chunks.push(Buffer.from([28, 3]));
     writeFlUtf16(chunks, 201, 'Fruity Wrapper');
     const d4 = Buffer.alloc(52);
@@ -421,21 +502,37 @@ function buildFlStudioFstBuffer(doc) {
   writeFlVar(chunks, 236, Buffer.from('000000004c00000000000000', 'hex'));
 
   for (let slot = 0; slot < 10; slot++) {
-    if (slot < vstNodes.length) {
-      const info = resolveTuidEntry(vstNodes[slot]);
-      writeFlUtf16(chunks, 201, 'Fruity Wrapper');
-      const d4 = Buffer.alloc(52);
-      d4.writeUInt32LE(11, 0);
-      d4.writeUInt32LE(slot, 4);
-      d4.writeUInt32LE(info.bypass ? 0 : 2, 8);
-      d4.writeUInt32LE(320, 16);
-      writeFlVar(chunks, 212, d4);
-      writeFlUtf16(chunks, 203, info.name || info.flPlugin);
-      const meta = Buffer.alloc(10);
-      meta[0] = 155; meta.writeUInt32LE(0, 1);
-      meta[5] = 128; meta.writeUInt32LE(0x00565148, 6);
-      chunks.push(meta);
-      writeFlVar(chunks, 213, buildWrapperChunk(info, true));
+    if (slot < flNodes.length) {
+      const node = flNodes[slot];
+      if (isFlNativeNode(node)) {
+        const ids = (node && node.ids) || {};
+        const flName = ids.flPluginName || ids.name || node.name || 'Fruity Wrapper';
+        const dispName = ids.name || node.name || flName;
+        writeFlUtf16(chunks, 201, flName);
+        writeFlVar(chunks, 212, buildFlD4Buffer(node, slot, true));
+        writeFlUtf16(chunks, 203, dispName);
+        const meta = Buffer.alloc(10);
+        meta[0] = 155; meta.writeUInt32LE(0, 1);
+        meta[5] = 128; meta.writeUInt32LE(0x00565148, 6);
+        chunks.push(meta);
+        const rawState = node.stateBase64 ? Buffer.from(node.stateBase64, 'base64') : Buffer.alloc(0);
+        writeFlVar(chunks, 213, rawState);
+      } else {
+        const info = resolveTuidEntry(node);
+        writeFlUtf16(chunks, 201, 'Fruity Wrapper');
+        const d4 = Buffer.alloc(52);
+        d4.writeUInt32LE(11, 0);
+        d4.writeUInt32LE(slot, 4);
+        d4.writeUInt32LE(info.bypass ? 0 : 2, 8);
+        d4.writeUInt32LE(320, 16);
+        writeFlVar(chunks, 212, d4);
+        writeFlUtf16(chunks, 203, info.name || info.flPlugin);
+        const meta = Buffer.alloc(10);
+        meta[0] = 155; meta.writeUInt32LE(0, 1);
+        meta[5] = 128; meta.writeUInt32LE(0x00565148, 6);
+        chunks.push(meta);
+        writeFlVar(chunks, 213, buildWrapperChunk(info, true));
+      }
     }
     const endSlot = Buffer.alloc(3);
     endSlot[0] = 98; endSlot.writeUInt16LE(slot, 1);
@@ -887,6 +984,8 @@ async function handleApi(req, res, pathname) {
     const description = String(b.description || '').slice(0, 500);
     const isPublic = b.isPublic !== false;
     const plugins = pluginNames(patch);
+    const flNativePlugins = flNativePluginNames(patch);
+    const hasFlNative = flNativePlugins.length > 0;
     const { category, tags } = inferCategoryAndTags({
       title, description, plugins, category: b.category, tags: b.tags,
     });
@@ -894,11 +993,11 @@ async function handleApi(req, res, pathname) {
     const createdAt = new Date().toISOString();
     fs.writeFileSync(
       path.join(PATCHES, code + '.json'),
-      JSON.stringify({ code, title, author, description, category, tags, isPublic, patch, createdAt, downloads: 0 }, null, 2)
+      JSON.stringify({ code, title, author, description, category, tags, isPublic, flNativePlugins, hasFlNative, patch, createdAt, downloads: 0 }, null, 2)
     );
-    db.patches[code] = { code, title, author, description, category, tags, isPublic, plugins, createdAt, downloads: 0 };
+    db.patches[code] = { code, title, author, description, category, tags, isPublic, plugins, flNativePlugins, hasFlNative, createdAt, downloads: 0 };
     saveDb();
-    return send(res, 201, { code, category, tags });
+    return send(res, 201, { code, category, tags, flNativePlugins, hasFlNative });
   }
 
   const getM = pathname.match(/^\/api\/p\/([A-Za-z0-9]+)$/);
@@ -908,7 +1007,22 @@ async function handleApi(req, res, pathname) {
     const f = path.join(PATCHES, code + '.json');
     if (!fs.existsSync(f)) return send(res, 404, { error: 'Code introuvable. Demande a ton pote de re-publier.' });
     const doc = JSON.parse(fs.readFileSync(f, 'utf8'));
-    return send(res, 200, { code: doc.code, title: doc.title, author: doc.author, description: doc.description, patch: doc.patch, createdAt: doc.createdAt, downloads: doc.downloads || 0 });
+    const flNativePlugins = Array.isArray(doc.flNativePlugins) ? doc.flNativePlugins : flNativePluginNames(doc.patch);
+    const hasFlNative = flNativePlugins.length > 0;
+    return send(res, 200, {
+      code: doc.code,
+      title: doc.title,
+      author: doc.author,
+      description: doc.description,
+      category: doc.category || '',
+      tags: doc.tags || [],
+      plugins: pluginNames(doc.patch),
+      flNativePlugins,
+      hasFlNative,
+      patch: doc.patch,
+      createdAt: doc.createdAt,
+      downloads: doc.downloads || 0,
+    });
   }
 
   const dlM = pathname.match(/^\/api\/p\/([A-Za-z0-9]+)\/download$/);
@@ -1047,12 +1161,17 @@ async function handleApi(req, res, pathname) {
       arr.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     }
 
-    const presets = arr.slice(0, limit).map((p) => ({
-      ...p,
-      category: p.category && CATEGORIES[p.category] ? p.category : 'fx',
-      categoryLabel: CATEGORIES[p.category] || 'FX & Creative',
-      tags: p.tags || [],
-    }));
+    const presets = arr.slice(0, limit).map((p) => {
+      const flNativePlugins = Array.isArray(p.flNativePlugins) ? p.flNativePlugins : [];
+      return {
+        ...p,
+        category: p.category && CATEGORIES[p.category] ? p.category : 'fx',
+        categoryLabel: CATEGORIES[p.category] || 'FX & Creative',
+        tags: p.tags || [],
+        flNativePlugins,
+        hasFlNative: Boolean(p.hasFlNative || flNativePlugins.length > 0),
+      };
+    });
 
     return send(res, 200, {
       presets,

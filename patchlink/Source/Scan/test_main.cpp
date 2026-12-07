@@ -102,18 +102,19 @@ int runFstTest(const juce::String& fstPath, bool instantiate)
         }
 
         juce::PluginDescription desc;
-        const bool resolved = resolveFromList(list, e, desc);
-        if (resolved) ++resolvedCount;
+        const bool resolved = !e.isFlNative && resolveFromList(list, e, desc);
+        if (resolved || e.isFlNative) ++resolvedCount;
 
-        printf("  [%d] slot=\"%s\" plugin=\"%s\" vst2=%s bypass=%s uid=%08x stateBytes=%d -> %s (%s)\n",
+        printf("  [%d] slot=\"%s\" plugin=\"%s\" flNative=%s vst2=%s bypass=%s uid=%08x stateBytes=%d -> %s (%s)\n",
                (int)i,
                e.slotName.toRawUTF8(),
                e.pluginName.toRawUTF8(),
+               e.isFlNative ? "true" : "false",
                e.isVst2 ? "true" : "false",
                e.bypass ? "true" : "false",
                (unsigned)e.juceUniqueId,
                (int)stateBytes.getSize(),
-               resolved ? desc.name.toRawUTF8() : "NOT FOUND",
+               e.isFlNative ? "FL STUDIO ONLY (preserved for .fst)" : (resolved ? desc.name.toRawUTF8() : "NOT FOUND"),
                resolved ? desc.fileOrIdentifier.toRawUTF8() : "");
 
         if (instantiate && resolved)
@@ -227,6 +228,7 @@ int runExportRoundtripTest(const juce::String& inputPath)
     const juce::File inFile(inputPath);
     juce::var patchVar;
     int expectedVst3 = 0;
+    int expectedFl = 0;
 
     if (inFile.hasFileExtension(".patchlink;.json"))
     {
@@ -234,9 +236,16 @@ int runExportRoundtripTest(const juce::String& inputPath)
         if (auto* o = patchVar.getDynamicObject())
             if (auto* nodesArr = o->getProperty("nodes").getArray())
                 for (const auto& n : *nodesArr)
-                    if (dawexport::detail::extractNodeInfo(n).format.isEmpty()
-                        || dawexport::detail::extractNodeInfo(n).format.equalsIgnoreCase("VST3"))
+                {
+                    const auto info = dawexport::detail::extractNodeInfo(n);
+                    if (info.isFlNative)
+                        ++expectedFl;
+                    else if (info.format.isEmpty() || info.format.equalsIgnoreCase("VST3"))
+                    {
                         ++expectedVst3;
+                        ++expectedFl;
+                    }
+                }
     }
     else
     {
@@ -250,7 +259,17 @@ int runExportRoundtripTest(const juce::String& inputPath)
         }
         patchVar = flstudio::parsedFstToPatchVar(parsed, &list);
         for (const auto& p : parsed.plugins)
-            if (!p.isVst2) ++expectedVst3;
+        {
+            if (p.isFlNative)
+            {
+                ++expectedFl;
+            }
+            else if (!p.isVst2)
+            {
+                ++expectedVst3;
+                ++expectedFl;
+            }
+        }
     }
 
     auto* root = patchVar.getDynamicObject();
@@ -270,22 +289,23 @@ int runExportRoundtripTest(const juce::String& inputPath)
     }
 
     const auto reparsed = flstudio::parseFstData(fstOut.getData(), fstOut.getSize());
-    const int expectedFst = juce::jmin(10, expectedVst3);
+    const int expectedFst = juce::jmin(10, expectedFl);
     if (!reparsed.valid || (int)reparsed.plugins.size() != expectedFst)
     {
         printf("EXPORT TEST FAIL: FST roundtrip mismatch (got=%d expected=%d err=%s)\n",
                (int)reparsed.plugins.size(), expectedFst, reparsed.error.toRawUTF8());
         return 5;
     }
-    printf("ROUNDTRIP FST OK: %d VST3 slots, trackName=\"%s\", %d bytes\n",
-           (int)reparsed.plugins.size(), reparsed.trackName.toRawUTF8(), (int)fstOut.getSize());
+    printf("ROUNDTRIP FST OK: %d slot(s) (%d FL-native + %d VST3), trackName=\"%s\", %d bytes\n",
+           (int)reparsed.plugins.size(), expectedFl - expectedVst3, expectedVst3,
+           reparsed.trackName.toRawUTF8(), (int)fstOut.getSize());
 
     for (size_t i = 0; i < reparsed.plugins.size(); ++i)
     {
         const auto& rp = reparsed.plugins[i];
-        if (rp.tuidHex.length() != 32 || rp.stateBase64.isEmpty())
+        if ((!rp.isFlNative && rp.tuidHex.length() != 32) || rp.stateBase64.isEmpty())
         {
-            printf("EXPORT TEST FAIL: missing tuid or state on FST slot %d\n", (int)i);
+            printf("EXPORT TEST FAIL: missing metadata or state on FST slot %d\n", (int)i);
             return 6;
         }
     }
@@ -304,82 +324,102 @@ int runExportRoundtripTest(const juce::String& inputPath)
     }
     printf("SINGLE FST OK: %s (%d bytes)\n", reparsedSingle.plugins[0].slotName.toRawUTF8(), (int)singleFst.getSize());
 
-    // VST3 .vstpreset roundtrip
-    juce::MemoryBlock vstPreset;
-    if (!dawexport::buildSteinbergVstPreset(arr->getReference(0), vstPreset, err)
-        || vstPreset.getSize() < 48 || std::memcmp(vstPreset.getData(), "VST3", 4) != 0)
+    if (expectedVst3 > 0)
     {
-        printf("EXPORT TEST FAIL: .vstpreset: %s\n", err.toRawUTF8());
-        return 9;
-    }
-    const auto reparsedVp = flstudio::parseVstPresetData(vstPreset.getData(), vstPreset.getSize(), "Preset");
-    if (!reparsedVp.valid || reparsedVp.plugins.size() != 1
-        || reparsedVp.plugins[0].fuidHex.length() != 32 || reparsedVp.plugins[0].stateBase64.isEmpty())
-    {
-        printf("EXPORT TEST FAIL: .vstpreset roundtrip (%s)\n", reparsedVp.error.toRawUTF8());
-        return 10;
-    }
-    printf("ROUNDTRIP VSTPRESET OK: fuid=%s stateB64=%d (%d bytes)\n",
-           reparsedVp.plugins[0].fuidHex.toRawUTF8(), reparsedVp.plugins[0].stateBase64.length(), (int)vstPreset.getSize());
-
-    // REAPER .RfxChain roundtrip
-    juce::String rfx;
-    if (!dawexport::buildReaperRfxChain(patchVar, rfx, err) || !rfx.contains("<VST \"VST3:"))
-    {
-        printf("EXPORT TEST FAIL: .RfxChain: %s\n", err.toRawUTF8());
-        return 11;
-    }
-    const auto reparsedRfx = flstudio::parseReaperRfxChainData(rfx.toRawUTF8(), rfx.getNumBytesAsUTF8(), "ReaperChain");
-    if (!reparsedRfx.valid || (int)reparsedRfx.plugins.size() != expectedVst3)
-    {
-        printf("EXPORT TEST FAIL: .RfxChain roundtrip got=%d expected=%d err=%s\n",
-               (int)reparsedRfx.plugins.size(), expectedVst3, reparsedRfx.error.toRawUTF8());
-        return 12;
-    }
-    for (size_t i = 0; i < reparsedRfx.plugins.size(); ++i)
-    {
-        if (reparsedRfx.plugins[i].fuidHex.length() != 32 || reparsedRfx.plugins[i].stateBase64.isEmpty())
+        int firstVst3Index = -1;
+        for (int i = 0; i < arr->size(); ++i)
         {
-            printf("EXPORT TEST FAIL: missing fuid or state in .RfxChain slot %d\n", (int)i);
-            return 13;
+            const auto info = dawexport::detail::extractNodeInfo(arr->getReference(i));
+            if (!info.isFlNative && (info.format.isEmpty() || info.format.equalsIgnoreCase("VST3")))
+            {
+                firstVst3Index = i;
+                break;
+            }
         }
-    }
-    printf("ROUNDTRIP RFXCHAIN OK: %d plugins, %d chars\n", (int)reparsedRfx.plugins.size(), rfx.length());
-
-    // Ableton Live .adg roundtrip (verify GZIP 0x1F 0x8B header + full XML decode)
-    juce::MemoryBlock adgOut;
-    if (!dawexport::buildAbletonAdgRack(patchVar, adgOut, err) || adgOut.getSize() < 20)
-    {
-        printf("EXPORT TEST FAIL: .adg: %s\n", err.toRawUTF8());
-        return 14;
-    }
-    const auto* adgBytes = static_cast<const uint8_t*>(adgOut.getData());
-    if (adgBytes[0] != 0x1f || adgBytes[1] != 0x8b)
-    {
-        printf("EXPORT TEST FAIL: .adg missing GZIP magic (got %02x %02x)\n", adgBytes[0], adgBytes[1]);
-        return 15;
-    }
-    const auto reparsedAdg = flstudio::parseAbletonAdgData(adgOut.getData(), adgOut.getSize(), "AbletonRack");
-    if (!reparsedAdg.valid || (int)reparsedAdg.plugins.size() != expectedVst3)
-    {
-        printf("EXPORT TEST FAIL: .adg roundtrip got=%d expected=%d err=%s\n",
-               (int)reparsedAdg.plugins.size(), expectedVst3, reparsedAdg.error.toRawUTF8());
-        return 16;
-    }
-    for (size_t i = 0; i < reparsedAdg.plugins.size(); ++i)
-    {
-        if (reparsedAdg.plugins[i].fuidHex.length() != 32 || reparsedAdg.plugins[i].stateBase64.isEmpty())
+        // VST3 .vstpreset roundtrip
+        juce::MemoryBlock vstPreset;
+        if (firstVst3Index < 0
+            || !dawexport::buildSteinbergVstPreset(arr->getReference(firstVst3Index), vstPreset, err)
+            || vstPreset.getSize() < 48 || std::memcmp(vstPreset.getData(), "VST3", 4) != 0)
         {
-            printf("EXPORT TEST FAIL: missing fuid or state in .adg slot %d\n", (int)i);
-            return 17;
+            printf("EXPORT TEST FAIL: .vstpreset: %s\n", err.toRawUTF8());
+            return 9;
         }
+        const auto reparsedVp = flstudio::parseVstPresetData(vstPreset.getData(), vstPreset.getSize(), "Preset");
+        if (!reparsedVp.valid || reparsedVp.plugins.size() != 1
+            || reparsedVp.plugins[0].fuidHex.length() != 32 || reparsedVp.plugins[0].stateBase64.isEmpty())
+        {
+            printf("EXPORT TEST FAIL: .vstpreset roundtrip (%s)\n", reparsedVp.error.toRawUTF8());
+            return 10;
+        }
+        printf("ROUNDTRIP VSTPRESET OK: fuid=%s stateB64=%d (%d bytes)\n",
+               reparsedVp.plugins[0].fuidHex.toRawUTF8(), reparsedVp.plugins[0].stateBase64.length(), (int)vstPreset.getSize());
+
+        // REAPER .RfxChain roundtrip
+        juce::String rfx;
+        if (!dawexport::buildReaperRfxChain(patchVar, rfx, err) || !rfx.contains("<VST \"VST3:"))
+        {
+            printf("EXPORT TEST FAIL: .RfxChain: %s\n", err.toRawUTF8());
+            return 11;
+        }
+        const auto reparsedRfx = flstudio::parseReaperRfxChainData(rfx.toRawUTF8(), rfx.getNumBytesAsUTF8(), "ReaperChain");
+        if (!reparsedRfx.valid || (int)reparsedRfx.plugins.size() != expectedVst3)
+        {
+            printf("EXPORT TEST FAIL: .RfxChain roundtrip got=%d expected=%d err=%s\n",
+                   (int)reparsedRfx.plugins.size(), expectedVst3, reparsedRfx.error.toRawUTF8());
+            return 12;
+        }
+        for (size_t i = 0; i < reparsedRfx.plugins.size(); ++i)
+        {
+            if (reparsedRfx.plugins[i].fuidHex.length() != 32 || reparsedRfx.plugins[i].stateBase64.isEmpty())
+            {
+                printf("EXPORT TEST FAIL: missing fuid or state in .RfxChain slot %d\n", (int)i);
+                return 13;
+            }
+        }
+        printf("ROUNDTRIP RFXCHAIN OK: %d plugins, %d chars\n", (int)reparsedRfx.plugins.size(), rfx.length());
+
+        // Ableton Live .adg roundtrip (verify GZIP 0x1F 0x8B header + full XML decode)
+        juce::MemoryBlock adgOut;
+        if (!dawexport::buildAbletonAdgRack(patchVar, adgOut, err) || adgOut.getSize() < 20)
+        {
+            printf("EXPORT TEST FAIL: .adg: %s\n", err.toRawUTF8());
+            return 14;
+        }
+        const auto* adgBytes = static_cast<const uint8_t*>(adgOut.getData());
+        if (adgBytes[0] != 0x1f || adgBytes[1] != 0x8b)
+        {
+            printf("EXPORT TEST FAIL: .adg missing GZIP magic (got %02x %02x)\n", adgBytes[0], adgBytes[1]);
+            return 15;
+        }
+        const auto reparsedAdg = flstudio::parseAbletonAdgData(adgOut.getData(), adgOut.getSize(), "AbletonRack");
+        if (!reparsedAdg.valid || (int)reparsedAdg.plugins.size() != expectedVst3)
+        {
+            printf("EXPORT TEST FAIL: .adg roundtrip got=%d expected=%d err=%s\n",
+                   (int)reparsedAdg.plugins.size(), expectedVst3, reparsedAdg.error.toRawUTF8());
+            return 16;
+        }
+        for (size_t i = 0; i < reparsedAdg.plugins.size(); ++i)
+        {
+            if (reparsedAdg.plugins[i].fuidHex.length() != 32 || reparsedAdg.plugins[i].stateBase64.isEmpty())
+            {
+                printf("EXPORT TEST FAIL: missing fuid or state in .adg slot %d\n", (int)i);
+                return 17;
+            }
+        }
+        printf("ROUNDTRIP ABLETON ADG OK: %d plugins, %d gz bytes (magic 1f 8b)\n",
+               (int)reparsedAdg.plugins.size(), (int)adgOut.getSize());
     }
-    printf("ROUNDTRIP ABLETON ADG OK: %d plugins, %d gz bytes (magic 1f 8b)\n",
-           (int)reparsedAdg.plugins.size(), (int)adgOut.getSize());
+    else
+    {
+        printf("NO VST3 SLOTS (FL-native only preset): skipping VST3-only DAW formats cleanly.\n");
+    }
 
     for (auto fmt : { dawexport::TargetFormat::flStudioFst, dawexport::TargetFormat::reaperRfxChain,
                       dawexport::TargetFormat::abletonAdg, dawexport::TargetFormat::vstPreset })
     {
+        if (expectedVst3 == 0 && fmt != dawexport::TargetFormat::flStudioFst)
+            continue;
         const auto dragFiles = dawexport::prepareDragFiles(patchVar, fmt, err, -1);
         if (dragFiles.isEmpty() || !juce::File(dragFiles[0]).existsAsFile())
         {
@@ -387,7 +427,162 @@ int runExportRoundtripTest(const juce::String& inputPath)
             return 18;
         }
     }
-    printf("ALL 4 DAW FORMAT PREPARE DRAG TESTS PASSED!\n");
+    printf("ALL APPLICABLE DAW FORMAT PREPARE DRAG TESTS PASSED!\n");
+    return 0;
+}
+
+int runFlNativeRoundtripSelfTest()
+{
+    const uint8_t compBytes[] = { 0x46, 0x51, 0x33, 0x43, 0x01, 0x02, 0x03, 0x04 };
+    const uint8_t contBytes[] = { 0x46, 0x51, 0x33, 0x70, 0x05, 0x06, 0x07, 0x08 };
+    const auto vstStateB64 = flstudio::packRawVst3ChunksToBase64(compBytes, sizeof(compBytes), contBytes, sizeof(contBytes));
+
+    const uint8_t eqStateBytes[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    const auto eqStateB64 = juce::Base64::toBase64(eqStateBytes, sizeof(eqStateBytes));
+
+    const uint8_t sgStateBytes[8] = { 0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44 };
+    const auto sgStateB64 = juce::Base64::toBase64(sgStateBytes, sizeof(sgStateBytes));
+
+    uint8_t d4Raw[52] {};
+    d4Raw[0] = 11;
+    d4Raw[4] = 0;
+    d4Raw[8] = 2;
+    d4Raw[16] = 65; // 0x41
+    const auto d4B64 = juce::Base64::toBase64(d4Raw, sizeof(d4Raw));
+
+    juce::DynamicObject::Ptr root = new juce::DynamicObject();
+    root->setProperty("app", "PatchLink");
+    root->setProperty("chainFormat", 2);
+    root->setProperty("sourceDaw", "FL Studio");
+    root->setProperty("name", "Mixed FL Chain");
+
+    juce::Array<juce::var> nodes;
+    {
+        juce::DynamicObject::Ptr no = new juce::DynamicObject();
+        no->setProperty("uid", 100);
+        no->setProperty("order", 0);
+        no->setProperty("bypass", false);
+        juce::DynamicObject::Ptr ids = new juce::DynamicObject();
+        ids->setProperty("name", "FabFilter Pro-Q 3");
+        ids->setProperty("manufacturer", "FabFilter");
+        ids->setProperty("format", "VST3");
+        ids->setProperty("fuidHex", "72C4DB717A4D459AB97E51745D84B39D");
+        no->setProperty("ids", juce::var(ids.get()));
+        no->setProperty("stateBase64", vstStateB64);
+        nodes.add(juce::var(no.get()));
+    }
+    {
+        juce::DynamicObject::Ptr no = new juce::DynamicObject();
+        no->setProperty("uid", 101);
+        no->setProperty("order", 1);
+        no->setProperty("bypass", false);
+        juce::DynamicObject::Ptr ids = new juce::DynamicObject();
+        ids->setProperty("name", "Parametric EQ 2");
+        ids->setProperty("manufacturer", "Image-Line");
+        ids->setProperty("format", "FLNative");
+        ids->setProperty("fileOrId", "Fruity Parametric EQ 2");
+        ids->setProperty("flPluginName", "Fruity Parametric EQ 2");
+        ids->setProperty("flD4Base64", d4B64);
+        no->setProperty("ids", juce::var(ids.get()));
+        no->setProperty("stateBase64", eqStateB64);
+        nodes.add(juce::var(no.get()));
+    }
+    {
+        juce::DynamicObject::Ptr no = new juce::DynamicObject();
+        no->setProperty("uid", 102);
+        no->setProperty("order", 2);
+        no->setProperty("bypass", true);
+        juce::DynamicObject::Ptr ids = new juce::DynamicObject();
+        ids->setProperty("name", "Soundgoodizer");
+        ids->setProperty("manufacturer", "Image-Line");
+        ids->setProperty("format", "FLNative");
+        ids->setProperty("fileOrId", "Soundgoodizer");
+        ids->setProperty("flPluginName", "Soundgoodizer");
+        no->setProperty("ids", juce::var(ids.get()));
+        no->setProperty("stateBase64", sgStateB64);
+        nodes.add(juce::var(no.get()));
+    }
+    root->setProperty("nodes", nodes);
+    const juce::var patchVar(root.get());
+
+    juce::String err;
+    juce::MemoryBlock fstOut;
+    if (!dawexport::buildFlStudioMixerTrackFst(patchVar, fstOut, err))
+    {
+        printf("FL SELF-TEST FAIL: buildFlStudioMixerTrackFst: %s\n", err.toRawUTF8());
+        return 41;
+    }
+
+    const auto reparsed = flstudio::parseFstData(fstOut.getData(), fstOut.getSize());
+    if (!reparsed.valid || reparsed.plugins.size() != 3)
+    {
+        printf("FL SELF-TEST FAIL: reparsed count=%d err=%s\n", (int)reparsed.plugins.size(), reparsed.error.toRawUTF8());
+        return 42;
+    }
+    if (reparsed.plugins[0].isFlNative || !reparsed.plugins[1].isFlNative || !reparsed.plugins[2].isFlNative)
+    {
+        printf("FL SELF-TEST FAIL: isFlNative flags mismatch\n");
+        return 43;
+    }
+    if (reparsed.plugins[1].pluginName != "Fruity Parametric EQ 2"
+        || reparsed.plugins[1].stateBase64 != eqStateB64
+        || reparsed.plugins[1].bypass
+        || reparsed.plugins[1].flD4Base64.isEmpty())
+    {
+        printf("FL SELF-TEST FAIL: slot 1 FLNative roundtrip mismatch (%s)\n", reparsed.plugins[1].pluginName.toRawUTF8());
+        return 44;
+    }
+    if (reparsed.plugins[2].pluginName != "Soundgoodizer"
+        || reparsed.plugins[2].stateBase64 != sgStateB64
+        || !reparsed.plugins[2].bypass)
+    {
+        printf("FL SELF-TEST FAIL: slot 2 bypassed FLNative roundtrip mismatch\n");
+        return 45;
+    }
+
+    juce::MemoryBlock singleFst;
+    if (!dawexport::buildFlStudioSingleFst(nodes.getReference(1), singleFst, err))
+    {
+        printf("FL SELF-TEST FAIL: single FLNative fst: %s\n", err.toRawUTF8());
+        return 46;
+    }
+    const auto reparsedSingle = flstudio::parseFstData(singleFst.getData(), singleFst.getSize());
+    if (!reparsedSingle.valid || reparsedSingle.plugins.size() != 1
+        || !reparsedSingle.plugins[0].isFlNative
+        || reparsedSingle.plugins[0].pluginName != "Fruity Parametric EQ 2"
+        || reparsedSingle.plugins[0].stateBase64 != eqStateB64)
+    {
+        printf("FL SELF-TEST FAIL: single FLNative roundtrip mismatch\n");
+        return 47;
+    }
+
+    // Verify VST3-only exports (Ableton .adg, REAPER .RfxChain) cleanly filter out FLNative nodes
+    juce::MemoryBlock adgOut;
+    if (!dawexport::buildAbletonAdgRack(patchVar, adgOut, err))
+    {
+        printf("FL SELF-TEST FAIL: mixed adg export: %s\n", err.toRawUTF8());
+        return 48;
+    }
+    const auto reparsedAdg = flstudio::parseAbletonAdgData(adgOut.getData(), adgOut.getSize(), "Rack");
+    if (!reparsedAdg.valid || reparsedAdg.plugins.size() != 1)
+    {
+        printf("FL SELF-TEST FAIL: adg should contain only the 1 VST3 plugin (got %d)\n", (int)reparsedAdg.plugins.size());
+        return 49;
+    }
+
+    // Verify FL-native-only patch gives clear FL-only error for Ableton/REAPER
+    juce::DynamicObject::Ptr flOnlyRoot = new juce::DynamicObject();
+    juce::Array<juce::var> flOnlyNodes;
+    flOnlyNodes.add(nodes.getReference(1));
+    flOnlyRoot->setProperty("nodes", flOnlyNodes);
+    juce::MemoryBlock shouldFail;
+    if (dawexport::buildAbletonAdgRack(juce::var(flOnlyRoot.get()), shouldFail, err) || !err.containsIgnoreCase("FL Studio"))
+    {
+        printf("FL SELF-TEST FAIL: expected FL Studio message on FL-only adg export\n");
+        return 50;
+    }
+
+    printf("FL NATIVE ROUNDTRIP SELF-TEST PASSED!\n");
     return 0;
 }
 
@@ -538,6 +733,10 @@ int runPresetDbAndCatalogTest()
     }
     tmpRoot.deleteRecursively();
     printf("LOCAL PRESET DB TESTS PASSED!\n");
+
+    const int flRc = runFlNativeRoundtripSelfTest();
+    if (flRc != 0)
+        return flRc;
 
     const auto cat = ShareClient::fetchCatalog("https://gg.trenas.fr/patchdrop", {}, {}, {}, "newest", 20);
     if (!cat.ok || cat.presets.empty())

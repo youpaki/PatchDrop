@@ -291,10 +291,12 @@ struct NodeInfo
     juce::String fileOrId;
     juce::String identifier;
     juce::String stateBase64;
+    juce::String flD4Base64;
     juce::String fuidHex;
     uint32_t reaperHash = 0;
     int uniqueId = 0;
     bool bypass = false;
+    bool isFlNative = false;
     bool hasTuid = false;
     std::array<uint8_t, 16> tuid {};
 };
@@ -313,6 +315,7 @@ inline NodeInfo extractNodeInfo(const juce::var& nodeVar)
     {
         info.name = ids->getProperty("name").toString();
         info.flPluginName = ids->getProperty("flPluginName").toString();
+        info.flD4Base64 = ids->getProperty("flD4Base64").toString();
         info.manufacturer = ids->getProperty("manufacturer").toString();
         info.format = ids->getProperty("format").toString();
         info.fileOrId = ids->getProperty("fileOrId").toString();
@@ -334,6 +337,18 @@ inline NodeInfo extractNodeInfo(const juce::var& nodeVar)
         info.manufacturer = no->getProperty("manufacturer").toString();
         info.format = no->getProperty("format").toString();
         info.fileOrId = no->getProperty("fileOrId").toString();
+    }
+
+    info.isFlNative = info.format.equalsIgnoreCase("FLNative");
+    if (info.isFlNative)
+    {
+        if (info.flPluginName.isEmpty())
+            info.flPluginName = info.name;
+        if (info.name.isEmpty())
+            info.name = info.flPluginName;
+        if (info.manufacturer.isEmpty())
+            info.manufacturer = "Image-Line";
+        return info;
     }
 
     if (!info.hasTuid && info.fuidHex.length() == 32)
@@ -405,7 +420,7 @@ inline NodeInfo extractNodeInfo(const juce::var& nodeVar)
     return info;
 }
 
-inline std::vector<NodeInfo> collectExportableVst3Nodes(const juce::var& patchVar)
+inline std::vector<NodeInfo> collectExportableNodes(const juce::var& patchVar, bool includeFlNative)
 {
     std::vector<NodeInfo> out;
     auto* root = patchVar.getDynamicObject();
@@ -423,9 +438,11 @@ inline std::vector<NodeInfo> collectExportableVst3Nodes(const juce::var& patchVa
         auto* no = n.getDynamicObject();
         if (no == nullptr) continue;
         auto info = extractNodeInfo(n);
-        if (info.format.isNotEmpty() && !info.format.equalsIgnoreCase("VST3"))
+        const bool okFormat = info.format.isEmpty() || info.format.equalsIgnoreCase("VST3")
+                           || (includeFlNative && info.isFlNative);
+        if (!okFormat)
             continue;
-        if (info.name.isEmpty() && info.fileOrId.isEmpty() && info.fuidHex.isEmpty())
+        if (info.name.isEmpty() && info.flPluginName.isEmpty() && info.fileOrId.isEmpty() && info.fuidHex.isEmpty())
             continue;
         const auto ordVar = no->getProperty("order");
         const int order = ordVar.isVoid() ? seq : static_cast<int>(ordVar);
@@ -438,6 +455,70 @@ inline std::vector<NodeInfo> collectExportableVst3Nodes(const juce::var& patchVa
     for (auto& item : tmp)
         out.push_back(std::move(item.info));
     return out;
+}
+
+inline std::vector<NodeInfo> collectExportableVst3Nodes(const juce::var& patchVar)
+{
+    return collectExportableNodes(patchVar, false);
+}
+
+inline std::vector<NodeInfo> collectExportableFlNodes(const juce::var& patchVar)
+{
+    return collectExportableNodes(patchVar, true);
+}
+
+inline bool patchContainsFlNative(const juce::var& patchVar)
+{
+    auto* root = patchVar.getDynamicObject();
+    if (root == nullptr)
+        return false;
+    auto* arr = root->getProperty("nodes").getArray();
+    if (arr == nullptr)
+        return false;
+    for (const auto& n : *arr)
+        if (extractNodeInfo(n).isFlNative)
+            return true;
+    return false;
+}
+
+inline void buildFlSlotD4(const NodeInfo& info, uint32_t slotIndex, bool mixerSlotStyle, uint8_t out52[52])
+{
+    std::memset(out52, 0, 52);
+    bool hasSaved = false;
+    if (info.flD4Base64.isNotEmpty())
+    {
+        juce::MemoryOutputStream mos;
+        if (juce::Base64::convertFromBase64(mos, info.flD4Base64) && mos.getDataSize() == 52)
+        {
+            std::memcpy(out52, mos.getData(), 52);
+            hasSaved = true;
+        }
+    }
+
+    auto readW = [&](int idx) -> uint32_t {
+        return juce::ByteOrder::littleEndianInt(out52 + idx * 4);
+    };
+    auto writeW = [&](int idx, uint32_t v) {
+        out52[idx * 4 + 0] = static_cast<uint8_t>(v & 0xffu);
+        out52[idx * 4 + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        out52[idx * 4 + 2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+        out52[idx * 4 + 3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+    };
+
+    if (mixerSlotStyle)
+    {
+        writeW(0, 11u);
+        writeW(1, slotIndex);
+        writeW(2, info.bypass ? 0u : 2u);
+        if (!hasSaved)
+            writeW(4, 320u);
+    }
+    else
+    {
+        if (!hasSaved || readW(0) == 0u)
+            writeW(0, 1u);
+        writeW(2, info.bypass ? 0u : 2u);
+    }
 }
 
 inline void writeVarInt(juce::MemoryOutputStream& mos, size_t v)
@@ -597,14 +678,14 @@ inline juce::String sanitizeFileBase(juce::String s, const juce::String& fallbac
 inline bool buildFlStudioSingleFst(const juce::var& nodeVar, juce::MemoryBlock& out, juce::String& err)
 {
     const auto info = detail::extractNodeInfo(nodeVar);
-    if (info.name.isEmpty() && info.fileOrId.isEmpty())
+    if (info.name.isEmpty() && info.flPluginName.isEmpty() && info.fileOrId.isEmpty())
     {
         err = "Missing plugin metadata.";
         return false;
     }
-    if (info.format.isNotEmpty() && !info.format.equalsIgnoreCase("VST3"))
+    if (!info.isFlNative && info.format.isNotEmpty() && !info.format.equalsIgnoreCase("VST3"))
     {
-        err = info.name + " is not a VST3 plugin.";
+        err = info.name + " is not a VST3 or FL Studio plugin.";
         return false;
     }
 
@@ -613,17 +694,44 @@ inline bool buildFlStudioSingleFst(const juce::var& nodeVar, juce::MemoryBlock& 
 
     static constexpr char kFlVer[] = "20.8.4.2576";
     detail::writeFlVarEvent(mos, 199, kFlVer, sizeof(kFlVer)); // includes null terminator
-    mos.writeByte(28);
-    mos.writeByte(3);
 
-    detail::writeFlUtf16Event(mos, 201, "Fruity Wrapper");
-    uint32_t d4[13] {};
-    d4[2] = info.bypass ? 0u : 2u;
-    detail::writeFlVarEvent(mos, 212, d4, sizeof(d4));
-    detail::writeFlUtf16Event(mos, 203, info.name.isNotEmpty() ? info.name : info.flPluginName);
+    if (info.isFlNative)
+    {
+        mos.writeByte(28);
+        mos.writeByte(1);
+        mos.writeByte(37);
+        mos.writeByte(1);
 
-    const auto wrapperChunk = detail::buildFruityWrapperPayload(info, false);
-    detail::writeFlVarEvent(mos, 213, wrapperChunk.getData(), wrapperChunk.getSize());
+        const auto flName = info.flPluginName.isNotEmpty() ? info.flPluginName : info.name;
+        detail::writeFlUtf16Event(mos, 201, flName);
+
+        uint8_t d4[52] {};
+        detail::buildFlSlotD4(info, 0, false, d4);
+        detail::writeFlVarEvent(mos, 212, d4, sizeof(d4));
+
+        detail::writeFlUtf16Event(mos, 203, info.name.isNotEmpty() ? info.name : flName);
+        mos.writeByte(static_cast<char>(155)); mos.writeInt(0);
+        mos.writeByte(static_cast<char>(128)); mos.writeInt(0x00565148);
+
+        juce::MemoryOutputStream rawState;
+        if (info.stateBase64.isNotEmpty())
+            juce::Base64::convertFromBase64(rawState, info.stateBase64);
+        detail::writeFlVarEvent(mos, 213, rawState.getData(), rawState.getDataSize());
+    }
+    else
+    {
+        mos.writeByte(28);
+        mos.writeByte(3);
+
+        detail::writeFlUtf16Event(mos, 201, "Fruity Wrapper");
+        uint32_t d4[13] {};
+        d4[2] = info.bypass ? 0u : 2u;
+        detail::writeFlVarEvent(mos, 212, d4, sizeof(d4));
+        detail::writeFlUtf16Event(mos, 203, info.name.isNotEmpty() ? info.name : info.flPluginName);
+
+        const auto wrapperChunk = detail::buildFruityWrapperPayload(info, false);
+        detail::writeFlVarEvent(mos, 213, wrapperChunk.getData(), wrapperChunk.getSize());
+    }
     mos.flush();
 
     out = detail::finalizeFlContainer(0x0030u, 0x0002u, 0x0030u, dt);
@@ -632,10 +740,10 @@ inline bool buildFlStudioSingleFst(const juce::var& nodeVar, juce::MemoryBlock& 
 
 inline bool buildFlStudioMixerTrackFst(const juce::var& patchVar, juce::MemoryBlock& out, juce::String& err)
 {
-    const auto nodes = detail::collectExportableVst3Nodes(patchVar);
+    const auto nodes = detail::collectExportableFlNodes(patchVar);
     if (nodes.empty())
     {
-        err = "No VST3 plugins in this chain to export as FL Studio .fst.";
+        err = "No FL Studio or VST3 plugins in this chain to export as .fst.";
         return false;
     }
 
@@ -667,21 +775,42 @@ inline bool buildFlStudioMixerTrackFst(const juce::var& patchVar, juce::MemoryBl
         if (slot < slotCount)
         {
             const auto& info = nodes[slot];
-            detail::writeFlUtf16Event(mos, 201, "Fruity Wrapper");
+            if (info.isFlNative)
+            {
+                const auto flName = info.flPluginName.isNotEmpty() ? info.flPluginName : info.name;
+                detail::writeFlUtf16Event(mos, 201, flName);
 
-            uint32_t d4[13] {};
-            d4[0] = 11u;
-            d4[1] = static_cast<uint32_t>(slot);
-            d4[2] = info.bypass ? 0u : 2u;
-            d4[4] = 320u;
-            detail::writeFlVarEvent(mos, 212, d4, sizeof(d4));
+                uint8_t d4[52] {};
+                detail::buildFlSlotD4(info, static_cast<uint32_t>(slot), true, d4);
+                detail::writeFlVarEvent(mos, 212, d4, sizeof(d4));
 
-            detail::writeFlUtf16Event(mos, 203, info.name.isNotEmpty() ? info.name : info.flPluginName);
-            mos.writeByte(static_cast<char>(155)); mos.writeInt(0);
-            mos.writeByte(static_cast<char>(128)); mos.writeInt(0x00565148);
+                detail::writeFlUtf16Event(mos, 203, info.name.isNotEmpty() ? info.name : flName);
+                mos.writeByte(static_cast<char>(155)); mos.writeInt(0);
+                mos.writeByte(static_cast<char>(128)); mos.writeInt(0x00565148);
 
-            const auto wrapperChunk = detail::buildFruityWrapperPayload(info, true);
-            detail::writeFlVarEvent(mos, 213, wrapperChunk.getData(), wrapperChunk.getSize());
+                juce::MemoryOutputStream rawState;
+                if (info.stateBase64.isNotEmpty())
+                    juce::Base64::convertFromBase64(rawState, info.stateBase64);
+                detail::writeFlVarEvent(mos, 213, rawState.getData(), rawState.getDataSize());
+            }
+            else
+            {
+                detail::writeFlUtf16Event(mos, 201, "Fruity Wrapper");
+
+                uint32_t d4[13] {};
+                d4[0] = 11u;
+                d4[1] = static_cast<uint32_t>(slot);
+                d4[2] = info.bypass ? 0u : 2u;
+                d4[4] = 320u;
+                detail::writeFlVarEvent(mos, 212, d4, sizeof(d4));
+
+                detail::writeFlUtf16Event(mos, 203, info.name.isNotEmpty() ? info.name : info.flPluginName);
+                mos.writeByte(static_cast<char>(155)); mos.writeInt(0);
+                mos.writeByte(static_cast<char>(128)); mos.writeInt(0x00565148);
+
+                const auto wrapperChunk = detail::buildFruityWrapperPayload(info, true);
+                detail::writeFlVarEvent(mos, 213, wrapperChunk.getData(), wrapperChunk.getSize());
+            }
         }
         mos.writeByte(98);
         mos.writeShort(static_cast<short>(slot));
@@ -737,6 +866,11 @@ inline void enrichParsedFstFromCache(flstudio::ParsedFst& parsed)
 inline bool buildSteinbergVstPreset(const juce::var& nodeVar, juce::MemoryBlock& out, juce::String& err)
 {
     const auto info = detail::extractNodeInfo(nodeVar);
+    if (info.isFlNative)
+    {
+        err = info.name + " is FL Studio-only and cannot export as .vstpreset. Export as FL Studio (.fst) instead.";
+        return false;
+    }
     if (info.format.isNotEmpty() && !info.format.equalsIgnoreCase("VST3"))
     {
         err = info.name + " is not a VST3 plugin.";
@@ -809,7 +943,9 @@ inline bool buildReaperRfxChain(const juce::var& patchVar, juce::String& outText
 
     if (nodes.empty())
     {
-        err = "No VST3 plugins in this chain to export as REAPER .RfxChain.";
+        err = detail::patchContainsFlNative(patchVar)
+                  ? "This chain only contains FL Studio-only native plugins. Export as FL Studio (.fst) instead."
+                  : "No VST3 plugins in this chain to export as REAPER .RfxChain.";
         return false;
     }
 
@@ -900,7 +1036,9 @@ inline bool buildAbletonAdgRack(const juce::var& patchVar, juce::MemoryBlock& ou
 
     if (nodes.empty())
     {
-        err = "No VST3 plugins in this chain to export as Ableton .adg.";
+        err = detail::patchContainsFlNative(patchVar)
+                  ? "This chain only contains FL Studio-only native plugins. Export as FL Studio (.fst) instead."
+                  : "No VST3 plugins in this chain to export as Ableton .adg.";
         return false;
     }
 

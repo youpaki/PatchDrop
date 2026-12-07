@@ -22,6 +22,7 @@ struct LocalPreset
     juce::String updatedAt;
     juce::StringArray tags;
     juce::StringArray plugins;
+    juce::StringArray flNativePlugins;
     int pluginCount = 0;
     int useCount = 0;
     bool favorite = false;
@@ -86,6 +87,40 @@ inline juce::StringArray extractPluginNamesFromPatch(const juce::var& patchVar)
                 if (n.isEmpty())
                     n = no->getProperty("name").toString().trim();
                 if (n.isNotEmpty())
+                    names.add(n);
+            }
+        }
+    }
+    return names;
+}
+
+inline juce::StringArray extractFlNativeNamesFromPatch(const juce::var& patchVar)
+{
+    juce::StringArray names;
+    auto* root = patchVar.getDynamicObject();
+    if (root == nullptr)
+        return names;
+    if (auto* arr = root->getProperty("nodes").getArray())
+    {
+        for (const auto& node : *arr)
+        {
+            if (auto* no = node.getDynamicObject())
+            {
+                juce::String fmt;
+                juce::String n;
+                if (auto* ids = no->getProperty("ids").getDynamicObject())
+                {
+                    fmt = ids->getProperty("format").toString();
+                    n = ids->getProperty("name").toString().trim();
+                    if (n.isEmpty())
+                        n = ids->getProperty("flPluginName").toString().trim();
+                }
+                else
+                {
+                    fmt = no->getProperty("format").toString();
+                    n = no->getProperty("name").toString().trim();
+                }
+                if (fmt.equalsIgnoreCase("FLNative") && n.isNotEmpty() && !names.contains(n))
                     names.add(n);
             }
         }
@@ -203,6 +238,7 @@ public:
                 meta.title = meta.id;
             meta.fileName = fn;
             meta.plugins = extractPluginNamesFromPatch(pv);
+            meta.flNativePlugins = extractFlNativeNamesFromPatch(pv);
             meta.pluginCount = meta.plugins.size();
             meta.category = inferCategoryFromMeta(meta.title, {}, meta.plugins);
             meta.createdAt = f.getLastModificationTime().toISO8601(true);
@@ -267,6 +303,7 @@ public:
             folders.add(meta.folder);
 
         meta.plugins = extractPluginNamesFromPatch(patchVar);
+        meta.flNativePlugins = extractFlNativeNamesFromPatch(patchVar);
         meta.pluginCount = meta.plugins.size();
         if (meta.category.trim().isEmpty())
             meta.category = inferCategoryFromMeta(meta.title, meta.description, meta.plugins);
@@ -650,6 +687,10 @@ private:
             for (const auto& n : *pArr)
                 if (n.toString().isNotEmpty()) p.plugins.add(n.toString());
 
+        if (auto* flArr = po->getProperty("flNativePlugins").getArray())
+            for (const auto& n : *flArr)
+                if (n.toString().isNotEmpty()) p.flNativePlugins.add(n.toString());
+
         if (p.fileName.isEmpty() && p.id.isNotEmpty())
             p.fileName = p.id + ".patchlink";
         if (p.pluginCount == 0 && !p.plugins.isEmpty())
@@ -681,6 +722,10 @@ private:
         juce::Array<juce::var> jPlugins;
         for (const auto& pl : p.plugins) jPlugins.add(pl);
         o->setProperty("plugins", jPlugins);
+
+        juce::Array<juce::var> jFlPlugins;
+        for (const auto& pl : p.flNativePlugins) jFlPlugins.add(pl);
+        o->setProperty("flNativePlugins", jFlPlugins);
         return juce::var(o.get());
     }
 };

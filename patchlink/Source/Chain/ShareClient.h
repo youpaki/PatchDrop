@@ -20,6 +20,7 @@ struct ShareClient
         juce::String createdAt;
         juce::StringArray tags;
         juce::StringArray plugins;
+        juce::StringArray flNativePlugins;
         int downloads = 0;
     };
 
@@ -109,6 +110,9 @@ struct ShareClient
         if (auto* pluginsArr = v.getProperty("plugins", juce::var()).getArray())
             for (const auto& p : *pluginsArr)
                 if (p.toString().isNotEmpty()) metaOut.plugins.add(p.toString());
+        if (auto* flArr = v.getProperty("flNativePlugins", juce::var()).getArray())
+            for (const auto& p : *flArr)
+                if (p.toString().isNotEmpty()) metaOut.flNativePlugins.add(p.toString());
         return true;
     }
 
@@ -203,6 +207,9 @@ struct ShareClient
                 if (auto* pArr = po->getProperty("plugins").getArray())
                     for (const auto& p : *pArr)
                         if (p.toString().isNotEmpty()) s.plugins.add(p.toString());
+                if (auto* flArr = po->getProperty("flNativePlugins").getArray())
+                    for (const auto& p : *flArr)
+                        if (p.toString().isNotEmpty()) s.flNativePlugins.add(p.toString());
                 if (s.code.isNotEmpty())
                     res.presets.push_back(std::move(s));
             }

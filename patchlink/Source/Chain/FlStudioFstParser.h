@@ -20,7 +20,9 @@ struct FstPluginEntry
     int juceUniqueId = 0;
     bool bypass = false;
     bool isVst2 = false;
+    bool isFlNative = false;
     juce::String stateBase64;
+    juce::String flD4Base64;
 };
 
 struct ParsedFst
@@ -315,6 +317,7 @@ inline ParsedFst parseFstData(const void* rawData, size_t totalSize)
     bool hasD4 = false;
     uint32_t d4_2 = 0;
     uint32_t d4_4 = 0;
+    juce::MemoryBlock curD4Raw;
 
     auto resetSlot = [&]()
     {
@@ -323,6 +326,7 @@ inline ParsedFst parseFstData(const void* rawData, size_t totalSize)
         hasD4 = false;
         d4_2 = 0;
         d4_4 = 0;
+        curD4Raw.reset();
     };
 
     while (pos < end)
@@ -385,6 +389,11 @@ inline ParsedFst parseFstData(const void* rawData, size_t totalSize)
             }
             else if (ev == 201) // 0xC9: FL internal plugin name
             {
+                curSlotName.clear();
+                hasD4 = false;
+                d4_2 = 0;
+                d4_4 = 0;
+                curD4Raw.reset();
                 curPlugin = decodeFlText(payload, length);
             }
             else if (ev == 203) // 0xCB: slot display name
@@ -398,6 +407,7 @@ inline ParsedFst parseFstData(const void* rawData, size_t totalSize)
                     hasD4 = true;
                     d4_2 = juce::ByteOrder::littleEndianInt(payload + 8);
                     d4_4 = juce::ByteOrder::littleEndianInt(payload + 16);
+                    curD4Raw.replaceAll(payload, 52);
                 }
             }
             else if (ev == 213) // 0xD5: plugin state chunk
@@ -462,7 +472,18 @@ inline ParsedFst parseFstData(const void* rawData, size_t totalSize)
                 }
                 else if (curPlugin.isNotEmpty() && !curPlugin.equalsIgnoreCase("Fruity Wrapper"))
                 {
-                    result.skipped.add(curPlugin + " (FL Studio native plugin)");
+                    FstPluginEntry flEntry;
+                    flEntry.isFlNative = true;
+                    flEntry.pluginName = curPlugin;
+                    flEntry.slotName = curSlotName.isNotEmpty() ? curSlotName : curPlugin;
+                    flEntry.vendor = "Image-Line";
+                    flEntry.filePath = curPlugin;
+                    flEntry.bypass = hasD4 && (d4_4 != 0u) && (d4_2 == 0u);
+                    if (length > 0)
+                        flEntry.stateBase64 = juce::Base64::toBase64(payload, length);
+                    if (curD4Raw.getSize() == 52)
+                        flEntry.flD4Base64 = juce::Base64::toBase64(curD4Raw.getData(), curD4Raw.getSize());
+                    result.plugins.push_back(std::move(flEntry));
                 }
             }
         }
@@ -1344,12 +1365,14 @@ inline juce::var parsedFstToPatchVar(const ParsedFst& parsed, const juce::KnownP
     juce::DynamicObject::Ptr root = new juce::DynamicObject();
     root->setProperty("app", "PatchLink");
     root->setProperty("chainFormat", 2);
+    if (parsed.sourceDaw.isNotEmpty())
+        root->setProperty("sourceDaw", parsed.sourceDaw);
     root->setProperty("name", parsed.trackName.isNotEmpty()
                                   ? parsed.trackName
                                   : (parsed.sourceDaw.isNotEmpty() ? parsed.sourceDaw + " Chain" : "FX Chain"));
 
     auto matchType = [&](const FstPluginEntry& entry, juce::PluginDescription& out) -> bool {
-        if (knownList == nullptr || entry.isVst2)
+        if (knownList == nullptr || entry.isVst2 || entry.isFlNative)
             return false;
         const auto types = knownList->getTypes();
         if (entry.juceUniqueId != 0)
@@ -1382,14 +1405,25 @@ inline juce::var parsedFstToPatchVar(const ParsedFst& parsed, const juce::KnownP
         if (displayName.isEmpty())
             displayName = entry.fuidHex.isNotEmpty() ? ("VST3 " + entry.fuidHex.substring(0, 8)) : ("Plugin " + juce::String(idx + 1));
         juce::PluginDescription desc;
-        const bool resolved = matchType(entry, desc);
-        if (!resolved)
+        bool resolved = false;
+        if (entry.isFlNative)
         {
             desc.name = displayName;
-            desc.manufacturerName = entry.vendor;
-            desc.pluginFormatName = entry.isVst2 ? "VST" : "VST3";
-            desc.fileOrIdentifier = entry.filePath;
-            desc.uniqueId = entry.juceUniqueId;
+            desc.manufacturerName = "Image-Line";
+            desc.pluginFormatName = "FLNative";
+            desc.fileOrIdentifier = entry.pluginName;
+        }
+        else
+        {
+            resolved = matchType(entry, desc);
+            if (!resolved)
+            {
+                desc.name = displayName;
+                desc.manufacturerName = entry.vendor;
+                desc.pluginFormatName = entry.isVst2 ? "VST" : "VST3";
+                desc.fileOrIdentifier = entry.filePath;
+                desc.uniqueId = entry.juceUniqueId;
+            }
         }
 
         auto* no = new juce::DynamicObject();
@@ -1407,7 +1441,9 @@ inline juce::var parsedFstToPatchVar(const ParsedFst& parsed, const juce::KnownP
         ids->setProperty("version", desc.version);
         ids->setProperty("format", desc.pluginFormatName);
         ids->setProperty("fileOrId", desc.fileOrIdentifier);
-        if (resolved)
+        if (entry.isFlNative)
+            ids->setProperty("identifier", "FLNative-" + entry.pluginName);
+        else if (resolved)
             ids->setProperty("identifier", desc.createIdentifierString());
         if (desc.uniqueId != 0)
             ids->setProperty("uniqueId", desc.uniqueId);
@@ -1419,6 +1455,8 @@ inline juce::var parsedFstToPatchVar(const ParsedFst& parsed, const juce::KnownP
             ids->setProperty("reaperHash", static_cast<juce::int64>(entry.reaperHash));
         if (entry.pluginName.isNotEmpty())
             ids->setProperty("flPluginName", entry.pluginName);
+        if (entry.flD4Base64.isNotEmpty())
+            ids->setProperty("flD4Base64", entry.flD4Base64);
         no->setProperty("ids", juce::var(ids));
         no->setProperty("stateBase64", entry.isVst2 ? juce::String{} : entry.stateBase64);
 

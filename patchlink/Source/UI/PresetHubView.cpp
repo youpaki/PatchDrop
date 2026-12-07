@@ -574,6 +574,7 @@ public:
         juce::String idOrCode;
         juce::String title, badgeText, subline, footerText;
         juce::StringArray plugins;
+        juce::StringArray flNativePlugins;
         bool selected = false;
         bool favorite = false;
         bool savedLocally = false;
@@ -602,12 +603,15 @@ public:
                 c.favorite = p.favorite;
                 c.selected = (owner.selectedLocalId == p.id);
                 c.plugins = p.plugins;
+                c.flNativePlugins = p.flNativePlugins;
 
                 const auto folderTxt = p.folder.isNotEmpty() ? p.folder : i18n::tr("Unsorted", "Non classé");
                 const auto catTxt = patchdb::categoryLabel(p.category, i18n::isFrench());
                 c.subline = folderTxt + "  ·  " + catTxt;
                 if (p.sourceCode.isNotEmpty())
                     c.subline += "  ·  " + p.sourceCode;
+                if (!p.flNativePlugins.isEmpty())
+                    c.subline += i18n::tr("  ·  ⚠ FL only", "  ·  ⚠ FL uniq.");
 
                 const auto dateStr = formatShortDate(p.updatedAt.isNotEmpty() ? p.updatedAt : p.createdAt);
                 juce::String leftMeta = p.author.isNotEmpty() ? p.author : i18n::tr("Local", "Local");
@@ -634,10 +638,13 @@ public:
                 c.selected = (owner.selectedOnlineCode == p.code);
                 c.savedLocally = owner.db.hasSourceCode(p.code);
                 c.plugins = p.plugins;
+                c.flNativePlugins = p.flNativePlugins;
 
                 const auto catTxt = p.category.isNotEmpty() ? patchdb::categoryLabel(p.category, i18n::isFrench())
                                                           : p.categoryLabel;
                 c.subline = catTxt + (c.savedLocally ? i18n::tr("  ·  Saved ✓", "  ·  Enregistré ✓") : juce::String());
+                if (!p.flNativePlugins.isEmpty())
+                    c.subline += i18n::tr("  ·  ⚠ FL only", "  ·  ⚠ FL uniq.");
 
                 const auto dateStr = formatShortDate(p.createdAt);
                 c.footerText = (p.author.isNotEmpty() ? p.author : i18n::tr("Anonymous", "Anonyme"))
@@ -747,7 +754,8 @@ public:
             for (int pi = 0; pi < shown; ++pi)
             {
                 const auto& pname = c.plugins[pi];
-                const bool installed = owner.isPluginInstalledLocally(pname);
+                const bool isFlOnly = c.flNativePlugins.contains(pname, true);
+                const bool installed = !isFlOnly && owner.isPluginInstalledLocally(pname);
                 const int textW = juce::jmin(140, juce::roundToInt(chipFont.getStringWidthFloat(pname)));
                 const int chipW = 16 + textW + 8;
                 if (cx + chipW > chipsArea.getRight() && cx > chipsArea.getX())
@@ -758,16 +766,16 @@ public:
                         break;
                 }
                 auto cr = juce::Rectangle<float>((float)cx, (float)cy, (float)chipW, 18.0f);
-                g.setColour(theme::panel);
+                g.setColour(isFlOnly ? theme::warning.withAlpha(0.10f) : theme::panel);
                 g.fillRoundedRectangle(cr, 4.0f);
-                g.setColour(theme::lineSoft);
+                g.setColour(isFlOnly ? theme::warning.withAlpha(0.45f) : theme::lineSoft);
                 g.drawRoundedRectangle(cr.reduced(0.5f), 4.0f, 1.0f);
 
                 // Availability dot
-                g.setColour(installed ? theme::accent : theme::warning.withAlpha(0.75f));
+                g.setColour(isFlOnly ? theme::warning : (installed ? theme::accent : theme::warning.withAlpha(0.75f)));
                 g.fillEllipse(cr.getX() + 6.0f, cr.getCentreY() - 2.5f, 5.0f, 5.0f);
 
-                g.setColour(installed ? theme::text : theme::muted);
+                g.setColour(isFlOnly ? theme::warning : (installed ? theme::text : theme::muted));
                 g.setFont(chipFont);
                 g.drawText(pname, cr.withTrimmedLeft(14).withTrimmedRight(5), juce::Justification::centredLeft, true);
                 cx += chipW + 5;
@@ -989,6 +997,7 @@ public:
         hasLocal = false;
         hasOnline = false;
         plugins.clear();
+        flNativePlugins.clear();
 
         if (owner.scope == Scope::local)
         {
@@ -997,6 +1006,7 @@ public:
                 hasLocal = true;
                 localItem = *p;
                 plugins = p->plugins;
+                flNativePlugins = p->flNativePlugins;
                 titleLabel.setText(p->title, juce::dontSendNotification);
                 const auto fLabel = p->folder.isNotEmpty() ? p->folder : i18n::tr("Unsorted", "Non classé");
                 juce::String m = fLabel + " · " + patchdb::categoryLabel(p->category, i18n::isFrench());
@@ -1021,6 +1031,7 @@ public:
                     hasOnline = true;
                     onlineItem = item;
                     plugins = item.plugins;
+                    flNativePlugins = item.flNativePlugins;
                     titleLabel.setText(item.title, juce::dontSendNotification);
                     juce::String m = item.code + " · " + patchdb::categoryLabel(item.category, i18n::isFrench())
                                    + " · " + juce::String(item.downloads) + " dl";
@@ -1086,6 +1097,22 @@ public:
             g.drawRoundedRectangle(pluginsListArea.toFloat().reduced(0.5f), 6.0f, 1.0f);
 
             int py = pluginsListArea.getY() + 8;
+            if (!flNativePlugins.isEmpty())
+            {
+                auto warnRect = juce::Rectangle<int>(pluginsListArea.getX() + 6, pluginsListArea.getY() + 6,
+                                                    pluginsListArea.getWidth() - 12, 26);
+                g.setColour(theme::warning.withAlpha(0.12f));
+                g.fillRoundedRectangle(warnRect.toFloat(), 4.0f);
+                g.setColour(theme::warning.withAlpha(0.4f));
+                g.drawRoundedRectangle(warnRect.toFloat().reduced(0.5f), 4.0f, 1.0f);
+                g.setColour(theme::warning);
+                g.setFont(theme::font(10.5f, true));
+                g.drawText(i18n::tr("⚠ FL Studio-only plugin(s) — included in .fst",
+                                    "⚠ Plugin(s) FL uniquement — inclus dans le .fst"),
+                           warnRect.reduced(8, 0), juce::Justification::centredLeft, true);
+                py = warnRect.getBottom() + 6;
+            }
+
             const auto rowFont = theme::font(12.0f);
             const auto statusFont = theme::mono(9.5f);
             for (int i = 0; i < plugins.size(); ++i)
@@ -1100,18 +1127,20 @@ public:
                     break;
                 }
                 const auto& pn = plugins[i];
-                const bool ok = owner.isPluginInstalledLocally(pn);
+                const bool isFlOnly = flNativePlugins.contains(pn, true);
+                const bool ok = !isFlOnly && owner.isPluginInstalledLocally(pn);
                 auto rowR = juce::Rectangle<int>(pluginsListArea.getX() + 10, py, pluginsListArea.getWidth() - 20, 20);
-                g.setColour(ok ? theme::accent : theme::warning);
+                g.setColour(isFlOnly ? theme::warning : (ok ? theme::accent : theme::warning));
                 g.fillEllipse((float)rowR.getX(), (float)rowR.getCentreY() - 3.0f, 6.0f, 6.0f);
 
-                auto stArea = rowR.removeFromRight(62);
-                g.setColour(ok ? theme::accent : theme::warning);
+                auto stArea = rowR.removeFromRight(68);
+                g.setColour(isFlOnly ? theme::warning : (ok ? theme::accent : theme::warning));
                 g.setFont(statusFont);
-                g.drawText(ok ? i18n::tr("READY", "PRÊT") : i18n::tr("MISSING", "ABSENT"),
+                g.drawText(isFlOnly ? i18n::tr("FL ONLY", "FL UNIQ.")
+                                    : (ok ? i18n::tr("READY", "PRÊT") : i18n::tr("MISSING", "ABSENT")),
                            stArea, juce::Justification::centredRight);
 
-                g.setColour(ok ? theme::text : theme::muted);
+                g.setColour(isFlOnly ? theme::warning : (ok ? theme::text : theme::muted));
                 g.setFont(rowFont);
                 g.drawText(pn, rowR.withTrimmedLeft(12), juce::Justification::centredLeft, true);
                 py += 22;
@@ -1189,6 +1218,7 @@ private:
     patchdb::LocalPreset localItem;
     ShareClient::OnlinePresetSummary onlineItem;
     juce::StringArray plugins;
+    juce::StringArray flNativePlugins;
     juce::Rectangle<int> pluginsListArea;
 
     juce::Label titleLabel, metaLabel, pluginsCaption;

@@ -40,6 +40,7 @@ struct ManifestEntry { juce::String name, version, format; size_t stateBytes = 0
 
 inline Portability scoreNode(const juce::String& format, const juce::String& stateB64, juce::String& note)
 {
+    if (format.compareIgnoreCase("FLNative") == 0) { note = "FL Studio only (loads when dropped on FL Studio)"; return Portability::Yellow; }
     if (format.compareIgnoreCase("VST3") == 0 || format.compareIgnoreCase("CLAP") == 0) {
         if (stateB64.isEmpty()) { note = "no state saved"; return Portability::Yellow; }
         return Portability::Green;
@@ -47,6 +48,40 @@ inline Portability scoreNode(const juce::String& format, const juce::String& sta
     if (format.compareIgnoreCase("AudioUnit") == 0) { note = "AU won't recall on Windows"; return Portability::Yellow; }
     note = "format may not travel cross-platform";
     return Portability::Yellow;
+}
+
+inline juce::StringArray collectFlNativeNames(const juce::var& chainRoot)
+{
+    juce::StringArray out;
+    auto* rootObj = chainRoot.getDynamicObject();
+    if (rootObj == nullptr)
+        return out;
+    if (auto* arr = rootObj->getProperty("nodes").getArray())
+    {
+        for (const auto& n : *arr)
+        {
+            if (auto* o = n.getDynamicObject())
+            {
+                juce::String fmt;
+                juce::String name;
+                if (auto* ids = o->getProperty("ids").getDynamicObject())
+                {
+                    fmt = ids->getProperty("format").toString();
+                    name = ids->getProperty("name").toString().trim();
+                    if (name.isEmpty())
+                        name = ids->getProperty("flPluginName").toString().trim();
+                }
+                else
+                {
+                    fmt = o->getProperty("format").toString();
+                    name = o->getProperty("name").toString().trim();
+                }
+                if (fmt.equalsIgnoreCase("FLNative") && name.isNotEmpty())
+                    out.add(name);
+            }
+        }
+    }
+    return out;
 }
 
 inline juce::StringArray manifestLines(const juce::var& chainRoot)
@@ -62,10 +97,14 @@ inline juce::StringArray manifestLines(const juce::var& chainRoot)
                 {
                     juce::String note; juce::String fmt = ids->getProperty("format").toString();
                     auto p = scoreNode(fmt, o->getProperty("stateBase64").toString(), note);
-                    juce::String icon = p == Portability::Green ? "[ok] " : "[!!] ";
+                    juce::String icon = fmt.equalsIgnoreCase("FLNative")
+                                            ? "[FL] "
+                                            : (p == Portability::Green ? "[ok] " : "[!!] ");
+                    const auto ver = ids->getProperty("version").toString();
                     out.add(icon + ids->getProperty("name").toString()
-                            + " " + ids->getProperty("version").toString()
-                            + " (" + fmt + ")" + (note.isNotEmpty() ? " - " + note : ""));
+                            + (ver.isNotEmpty() ? " " + ver : juce::String())
+                            + " (" + (fmt.equalsIgnoreCase("FLNative") ? juce::String("FL Studio Only") : fmt) + ")"
+                            + (note.isNotEmpty() ? " - " + note : ""));
                 }
     return out;
 }

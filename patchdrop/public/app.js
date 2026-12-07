@@ -213,6 +213,29 @@ function buildNodesFromPlugins(plugins, skipped, baseTitle, dawLabel, tuidDb = n
     }
 
     const displayName = slotName || pluginName || (fuid ? `VST3 ${fuid.slice(0, 8)}` : `Plugin ${idx + 1}`);
+    if (e.isFlNative) {
+      const flIds = {
+        name: displayName,
+        manufacturer: 'Image-Line',
+        version: '',
+        format: 'FLNative',
+        fileOrId: pluginName || displayName,
+        identifier: `FLNative-${pluginName || displayName}`,
+        flPluginName: pluginName || displayName,
+      };
+      if (e.flD4Base64) flIds.flD4Base64 = e.flD4Base64;
+      return {
+        uid: 100 + idx,
+        x: 280 + (idx % 4) * 230,
+        y: 200 + Math.floor(idx / 4) * 140,
+        order: idx,
+        bypass: Boolean(e.bypass),
+        wet: 1.0,
+        gainDb: 0.0,
+        ids: flIds,
+        stateBase64: e.stateBase64 || '',
+      };
+    }
     const ids = {
       name: displayName,
       manufacturer: vendor,
@@ -246,7 +269,7 @@ function buildNodesFromPlugins(plugins, skipped, baseTitle, dawLabel, tuidDb = n
   }
 
   return {
-    patch: { app: 'PatchLink', chainFormat: 2, name: baseTitle || `${dawLabel} Chain`, nodes, connections: [] },
+    patch: { app: 'PatchLink', chainFormat: 2, sourceDaw: dawLabel, name: baseTitle || `${dawLabel} Chain`, nodes, connections: [] },
     skipped,
   };
 }
@@ -268,11 +291,12 @@ function parseFstBufferInBrowser(arrayBuffer, fileName = 'FL Chain', tuidDb = nu
   let curPlugin = '';
   let curSlotName = '';
   let hasD4 = false, d4_2 = 0, d4_4 = 0;
+  let curD4Bytes = null;
   const plugins = [];
   const skipped = [];
   const utf8 = new TextDecoder('utf-8');
 
-  const resetSlot = () => { curPlugin = ''; curSlotName = ''; hasD4 = false; d4_2 = 0; d4_4 = 0; };
+  const resetSlot = () => { curPlugin = ''; curSlotName = ''; hasD4 = false; d4_2 = 0; d4_4 = 0; curD4Bytes = null; };
 
   while (pos < end) {
     const ev = bytes[pos++];
@@ -299,6 +323,11 @@ function parseFstBufferInBrowser(arrayBuffer, fileName = 'FL Chain', tuidDb = nu
         const t = decodeFlText(payload);
         if (t && !trackName) trackName = t;
       } else if (ev === 201) {
+        curSlotName = '';
+        hasD4 = false;
+        d4_2 = 0;
+        d4_4 = 0;
+        curD4Bytes = null;
         curPlugin = decodeFlText(payload);
       } else if (ev === 203) {
         curSlotName = decodeFlText(payload);
@@ -307,6 +336,7 @@ function parseFstBufferInBrowser(arrayBuffer, fileName = 'FL Chain', tuidDb = nu
         hasD4 = true;
         d4_2 = pdv.getUint32(8, true);
         d4_4 = pdv.getUint32(16, true);
+        curD4Bytes = payload.slice();
       } else if (ev === 213) {
         const pdv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         const wver = len >= 4 ? pdv.getUint32(0, true) : 0;
@@ -340,7 +370,19 @@ function parseFstBufferInBrowser(arrayBuffer, fileName = 'FL Chain', tuidDb = nu
           if (entry.filePath.toLowerCase().endsWith('.dll')) entry.isVst2 = true;
           if (entry.pluginName || entry.slotName || entry.filePath || entry.tuidHex || entry.uniqueId) plugins.push(entry);
         } else if (curPlugin && curPlugin.toLowerCase() !== 'fruity wrapper') {
-          skipped.push(curPlugin + ' (FL native)');
+          plugins.push({
+            slotName: curSlotName || curPlugin,
+            pluginName: curPlugin,
+            vendor: 'Image-Line',
+            filePath: curPlugin,
+            tuidHex: '',
+            uniqueId: 0,
+            bypass: hasD4 && d4_4 !== 0 && d4_2 === 0,
+            isVst2: false,
+            isFlNative: true,
+            flD4Base64: curD4Bytes ? bytesToBase64(curD4Bytes) : '',
+            stateBase64: len > 0 ? bytesToBase64(payload) : '',
+          });
         }
       }
     }
@@ -853,12 +895,17 @@ function buildPresetCard(p, { isPreview = false, activeTag = '', onTagSelect = n
 
   const pl = document.createElement('div');
   pl.className = 'plugins';
+  const flSet = new Set((p.flNativePlugins || []).map((x) => String(x).toLowerCase()));
   const allPlugins = p.plugins || [];
   const pluginList = allPlugins.slice(0, 4);
   if (pluginList.length) {
     for (const n of pluginList) {
       const s = document.createElement('span');
       s.textContent = n;
+      if (flSet.has(String(n).toLowerCase())) {
+        s.className = 'plugin-fl';
+        s.title = TR('card.flOnlyTip');
+      }
       pl.appendChild(s);
     }
     if (allPlugins.length > 4) {
@@ -872,6 +919,16 @@ function buildPresetCard(p, { isPreview = false, activeTag = '', onTagSelect = n
     pl.appendChild(s);
   }
   el.appendChild(pl);
+
+  const flList = p.flNativePlugins || [];
+  if (p.hasFlNative || flList.length) {
+    const warnEl = document.createElement('div');
+    warnEl.className = 'fl-warn-pill';
+    warnEl.textContent = TR('card.flOnlyWarn', {
+      list: flList.slice(0, 3).join(', ') + (flList.length > 3 ? ` +${flList.length - 3}` : ''),
+    });
+    el.appendChild(warnEl);
+  }
 
   const row = document.createElement('div');
   row.className = 'row';
@@ -1254,7 +1311,9 @@ if (previewGrid) {
         titleInput.value = (patch.name && patch.name !== 'Untitled chain') ? patch.name : f.name.replace(/\.[^/.]+$/, '');
       }
       const names = (patch.nodes || []).map((n) => (n.ids && n.ids.name) || n.name || '?').filter(Boolean);
-      setDropStatus(TR('drop.loaded', { name: f.name, n: names.length, list: names.slice(0, 6).join(', '), note }));
+      const flCount = (patch.nodes || []).filter((n) => ((n.ids && n.ids.format) || n.format || '').toUpperCase() === 'FLNATIVE').length;
+      const flNote = flCount ? TR('drop.flNativeNote', { n: flCount }) : '';
+      setDropStatus(TR('drop.loaded', { name: f.name, n: names.length, list: names.slice(0, 6).join(', '), note: note + flNote }));
     } catch (err) {
       stagedFilePatch = null;
       setDropStatus(TR('drop.errRead', { name: f.name, err: err.message }));

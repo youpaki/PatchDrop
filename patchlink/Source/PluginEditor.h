@@ -78,6 +78,8 @@ private:
     juce::String stagedPatchTitle;
     bool isDraggingFile = false;
     juce::String dragDropHint;
+    juce::StringArray activeFlNativeNames;
+    juce::Rectangle<int> flWarningBannerRect;
     std::map<juce::String, juce::MemoryBlock> droppedFileCache;
 
     void cacheDraggedFiles(const juce::StringArray& files);

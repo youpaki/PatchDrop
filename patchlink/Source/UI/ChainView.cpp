@@ -286,7 +286,7 @@ ChainView::Slot::Slot(Content& contentOwner, const PatchLinkProcessor::LoadedNod
     more.setTooltip(i18n::tr("Plugin actions", "Actions du plugin"));
     more.onClick = [this] {
         juce::PopupMenu menu;
-        menu.addItem(1, i18n::tr("Open interface", "Ouvrir l'interface"));
+        menu.addItem(1, i18n::tr("Open interface", "Ouvrir l'interface"), !node.isFlNative);
         menu.addItem(2, i18n::tr(enabled ? "Bypass" : "Enable", enabled ? "Désactiver" : "Activer"));
         menu.addItem(6, i18n::tr("Save single preset file...", "Enregistrer ce preset..."));
         const auto index = owner.slots.indexOf(this);
@@ -312,6 +312,7 @@ ChainView::Slot::Slot(Content& contentOwner, const PatchLinkProcessor::LoadedNod
     addAndMakeVisible(dragPreset);
     addAndMakeVisible(open);
     addAndMakeVisible(more);
+    open.setVisible(!node.isFlNative);
 }
 
 void ChainView::Slot::setNodeAndIndex(const PatchLinkProcessor::LoadedNode& n, int index)
@@ -319,6 +320,7 @@ void ChainView::Slot::setNodeAndIndex(const PatchLinkProcessor::LoadedNode& n, i
     node = n;
     enabled = !n.bypass;
     number = index + 1;
+    open.setVisible(!node.isFlNative);
     refreshEnabled();
 }
 
@@ -377,7 +379,8 @@ void ChainView::Slot::paint(juce::Graphics& g)
     g.setColour(border);
     g.drawRoundedRectangle(r, theme::radius, dragging ? 1.5f : 1.0f);
 
-    g.setColour(enabled ? theme::accent.withAlpha(0.75f + 0.25f * amount)
+    const auto accentCol = node.isFlNative ? theme::warning : theme::accent;
+    g.setColour(enabled ? accentCol.withAlpha(0.75f + 0.25f * amount)
                         : theme::faint.withAlpha(0.40f));
     g.fillRoundedRectangle(r.getX() + 1.5f, r.getY() + 12.0f, 3.0f, r.getHeight() - 24.0f, 1.5f);
 
@@ -392,7 +395,7 @@ void ChainView::Slot::paint(juce::Graphics& g)
         for (int col = 0; col < 2; ++col)
             g.fillEllipse(14.0f + col * 5, 36.0f + row * 7, 2.0f, 2.0f);
 
-    g.setColour(enabled ? theme::accent : theme::faint);
+    g.setColour(enabled ? accentCol : theme::faint);
     g.setFont(theme::mono(10.5f));
     g.drawText(juce::String::formatted("%02d", number), 32, 0, 30, getHeight(), juce::Justification::centred);
 
@@ -402,15 +405,36 @@ void ChainView::Slot::paint(juce::Graphics& g)
     g.setFont(theme::font(15.0f, true));
     const auto name = node.desc.name.isNotEmpty() ? node.desc.name : "Plugin " + juce::String(node.id.uid);
     g.drawText(name, text.removeFromTop(52), juce::Justification::centredLeft, true);
-    g.setColour(theme::muted);
-    g.setFont(theme::font(11.5f));
-    auto detail = node.desc.manufacturerName.isNotEmpty()
-                      ? node.desc.manufacturerName
-                      : i18n::tr("Unknown developer", "Développeur inconnu");
-    detail += "   /   " + node.desc.pluginFormatName;
-    if (node.desc.version.isNotEmpty()) detail += "   /   " + node.desc.version;
-    if (!enabled) detail += i18n::tr("   /   BYPASSED", "   /   DÉSACTIVÉ");
-    g.drawText(detail, text.removeFromTop(25), juce::Justification::centredLeft, true);
+    if (node.isFlNative)
+    {
+        g.setColour(theme::warning);
+        g.setFont(theme::font(11.5f));
+        juce::String flDetail = i18n::tr("Image-Line   /   FL Studio Only   /   Loads when dropped in FL Studio",
+                                         "Image-Line   /   FL Studio uniquement   /   Chargé dans FL Studio");
+        if (!enabled) flDetail += i18n::tr("   /   BYPASSED", "   /   DÉSACTIVÉ");
+        g.drawText(flDetail, text.removeFromTop(25), juce::Justification::centredLeft, true);
+
+        const auto pillRect = open.getBounds().expanded(14, -2).toFloat();
+        g.setColour(theme::warning.withAlpha(0.13f));
+        g.fillRoundedRectangle(pillRect, 6.0f);
+        g.setColour(theme::warning.withAlpha(0.45f));
+        g.drawRoundedRectangle(pillRect.reduced(0.5f), 6.0f, 1.0f);
+        g.setColour(theme::warning);
+        g.setFont(theme::mono(9.5f));
+        g.drawText(i18n::tr("FL ONLY", "FL UNIQ."), pillRect, juce::Justification::centred);
+    }
+    else
+    {
+        g.setColour(theme::muted);
+        g.setFont(theme::font(11.5f));
+        auto detail = node.desc.manufacturerName.isNotEmpty()
+                          ? node.desc.manufacturerName
+                          : i18n::tr("Unknown developer", "Développeur inconnu");
+        detail += "   /   " + node.desc.pluginFormatName;
+        if (node.desc.version.isNotEmpty()) detail += "   /   " + node.desc.version;
+        if (!enabled) detail += i18n::tr("   /   BYPASSED", "   /   DÉSACTIVÉ");
+        g.drawText(detail, text.removeFromTop(25), juce::Justification::centredLeft, true);
+    }
 }
 
 void ChainView::Slot::resized()

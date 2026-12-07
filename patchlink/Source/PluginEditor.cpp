@@ -387,6 +387,14 @@ void PatchLinkEditor::refreshViews()
                        + juce::String(sampleRate / 1000.0, 1) + " kHz", juce::dontSendNotification);
     if (proc.getScanManager().isScanning()) setStatus(i18n::tr("Indexing plugin library...", "Scan des plugins en cours..."));
     else if (statusLabel.getText().startsWith("Indexing") || statusLabel.getText().startsWith("Scan des plugins")) setStatus(i18n::tr("Ready", "Prêt"));
+
+    const bool hadFlBanner = !activeFlNativeNames.isEmpty();
+    activeFlNativeNames = !nodes.empty()
+                              ? proc.getLoadedFlNativeNames()
+                              : (stagedPatchVar.isObject() ? chainformat::collectFlNativeNames(stagedPatchVar)
+                                                           : juce::StringArray{});
+    if (hadFlBanner != !activeFlNativeNames.isEmpty())
+        resized();
     repaint();
 }
 
@@ -429,6 +437,27 @@ void PatchLinkEditor::paint(juce::Graphics& g)
 
     g.setColour(theme::accent);
     g.fillEllipse(23.0f, getHeight() - 20.0f, 5.0f, 5.0f);
+
+    if (!flWarningBannerRect.isEmpty() && !activeFlNativeNames.isEmpty())
+    {
+        auto b = flWarningBannerRect.toFloat();
+        g.setColour(theme::warning.withAlpha(0.11f));
+        g.fillRect(b);
+        g.setColour(theme::warning.withAlpha(0.35f));
+        g.drawHorizontalLine(flWarningBannerRect.getBottom() - 1, 0.0f, (float)getWidth());
+
+        auto badgeArea = flWarningBannerRect.reduced(22, 5);
+        g.setColour(theme::warning);
+        g.fillEllipse((float)badgeArea.getX(), (float)badgeArea.getCentreY() - 3.5f, 7.0f, 7.0f);
+
+        const auto msg = i18n::tr("FL Studio-only: ", "FL Studio uniquement : ")
+                       + activeFlNativeNames.joinIntoString(", ")
+                       + i18n::tr("  —  bypassed here, loads automatically when dropped in FL Studio (.fst)",
+                                  "  —  ignoré ici, chargé en glissant le .fst dans FL Studio");
+        g.setColour(theme::warning);
+        g.setFont(theme::font(11.5f, true));
+        g.drawText(msg, badgeArea.withTrimmedLeft(14), juce::Justification::centredLeft, true);
+    }
 }
 
 void PatchLinkEditor::resized()
@@ -472,6 +501,11 @@ void PatchLinkEditor::resized()
     footer.removeFromRight(16);
     chainInfo.setBounds(footer.removeFromRight(160));
     statusLabel.setBounds(footer);
+
+    if ((mode == Mode::simple || mode == Mode::patcher) && !activeFlNativeNames.isEmpty())
+        flWarningBannerRect = r.removeFromTop(32);
+    else
+        flWarningBannerRect = {};
 
     chainView.setBounds(r);
     patcherView.setBounds(r);
@@ -662,6 +696,17 @@ void PatchLinkEditor::loadPatchIntoProcessor(const juce::var& patch, const juce:
         }
         safe->setStatus(label + i18n::tr(" is ready", " prêt"));
         safe->refreshViews();
+        if (missing.isEmpty())
+        {
+            const auto flNames = safe->proc.getLoadedFlNativeNames();
+            if (!flNames.isEmpty())
+            {
+                safe->showToast(i18n::tr("Loaded (⚠ ", "Chargé (⚠ ") + juce::String(flNames.size())
+                                + i18n::tr(" FL Studio-only plugin(s) preserved for FL Studio .fst)",
+                                           " plugin(s) FL Studio conservé(s) pour FL Studio .fst)"));
+                return;
+            }
+        }
         safe->showMissingPlugins(missing, label);
     });
 }
@@ -881,6 +926,14 @@ void PatchLinkEditor::openScanDialog()
 
 void PatchLinkEditor::openPluginWindow(juce::AudioProcessorGraph::NodeID id)
 {
+    if (proc.isFlNativeNode(id))
+    {
+        auto* processor = proc.getNodeProcessor(id);
+        const auto name = processor != nullptr ? processor->getName() : juce::String("Plugin");
+        showToast(name + i18n::tr(" is FL Studio-only — drag .fst onto FL Studio to use it",
+                                  " est réservé à FL Studio — glissez le .fst dans FL Studio"));
+        return;
+    }
     auto* processor = proc.getNodeProcessor(id);
     if (processor == nullptr) { showToast("This plugin is no longer in the chain", true); return; }
     for (auto* window : pluginWindows)
@@ -1881,7 +1934,12 @@ void PatchLinkEditor::importFiles(const juce::StringArray& files, int x, int y)
                 if (state->loadedEffects == 1 && state->loadedChains == 0 && state->loadedMixerTracks == 0)
                 {
                     safe->setStatus(i18n::tr("Added ", "Ajouté : ") + state->lastLabel);
-                    safe->showToast(i18n::tr("Added ", "Ajouté : ") + state->lastLabel + i18n::tr(" preset", " (preset)"));
+                    const auto flNames = safe->proc.getLoadedFlNativeNames();
+                    safe->showToast(!flNames.isEmpty()
+                                        ? (i18n::tr("Added ", "Ajouté : ") + state->lastLabel
+                                           + i18n::tr(" (FL Studio-only — drag .fst to FL Studio)",
+                                                      " (FL Studio uniquement — glissez .fst dans FL)"))
+                                        : (i18n::tr("Added ", "Ajouté : ") + state->lastLabel + i18n::tr(" preset", " (preset)")));
                 }
                 else if (state->loadedEffects > 1 && state->loadedChains == 0 && state->loadedMixerTracks == 0)
                 {
@@ -1891,7 +1949,13 @@ void PatchLinkEditor::importFiles(const juce::StringArray& files, int x, int y)
                 }
                 else if (state->loadedMixerTracks > 0)
                 {
-                    const auto msg = i18n::tr("Loaded ", "Chargé : ") + state->lastSourceDaw + i18n::tr(" chain \"", " chaîne \"") + state->lastLabel + "\"";
+                    const auto flNames = safe->proc.getLoadedFlNativeNames();
+                    const auto msg = !flNames.isEmpty()
+                                         ? (i18n::tr("Loaded ", "Chargé : ") + state->lastSourceDaw + " \"" + state->lastLabel
+                                            + i18n::tr("\" (⚠ ", "\" (⚠ ") + juce::String(flNames.size())
+                                            + i18n::tr(" FL-only plugin(s) kept for FL .fst)",
+                                                       " plugin(s) FL conservé(s) pour FL .fst)"))
+                                         : (i18n::tr("Loaded ", "Chargé : ") + state->lastSourceDaw + i18n::tr(" chain \"", " chaîne \"") + state->lastLabel + "\"");
                     safe->setStatus(msg);
                     safe->showToast(msg);
                 }

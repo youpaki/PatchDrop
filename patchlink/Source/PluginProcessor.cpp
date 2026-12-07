@@ -3,6 +3,71 @@
 #include "Core/ChainFormat.h"
 #include "Chain/FlStudioFstParser.h"
 
+namespace
+{
+// Lightweight passthrough placeholder for FL Studio-only native plugins (e.g. Fruity Parametric EQ 2).
+// Preserves slot metadata and raw .fst state inside the graph so exporting/dragging back to FL Studio restores the plugin intact.
+class FlNativePlaceholderProcessor final : public juce::AudioProcessor
+{
+public:
+    FlNativePlaceholderProcessor(const juce::String& dispName,
+                                 const juce::String& flInternalName,
+                                 const juce::String& d4B64,
+                                 const juce::String& stateB64)
+        : AudioProcessor(BusesProperties()
+                             .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                             .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+          displayName(dispName.isNotEmpty() ? dispName : flInternalName),
+          flPluginName(flInternalName.isNotEmpty() ? flInternalName : dispName),
+          flD4Base64(d4B64),
+          rawStateBase64(stateB64)
+    {
+        setPlayConfigDetails(2, 2, 44100.0, 512);
+    }
+
+    const juce::String getName() const override { return displayName; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return {}; }
+    void changeProgramName(int, const juce::String&) override {}
+    bool hasEditor() const override { return false; }
+    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
+    void prepareToPlay(double, int) override {}
+    void releaseResources() override {}
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override {}
+    bool isBusesLayoutSupported(const BusesLayout& l) const override
+    {
+        const auto inSet = l.getMainInputChannelSet();
+        const auto outSet = l.getMainOutputChannelSet();
+        return (inSet == juce::AudioChannelSet::stereo() || inSet == juce::AudioChannelSet::mono())
+            && (outSet == juce::AudioChannelSet::stereo() || outSet == juce::AudioChannelSet::mono());
+    }
+    void getStateInformation(juce::MemoryBlock& dest) override
+    {
+        if (rawStateBase64.isNotEmpty())
+        {
+            juce::MemoryOutputStream mos(dest, false);
+            juce::Base64::convertFromBase64(mos, rawStateBase64);
+        }
+    }
+    void setStateInformation(const void* data, int size) override
+    {
+        if (data != nullptr && size > 0)
+            rawStateBase64 = juce::Base64::toBase64(data, static_cast<size_t>(size));
+    }
+
+    juce::String displayName;
+    juce::String flPluginName;
+    juce::String flD4Base64;
+    juce::String rawStateBase64;
+};
+} // namespace
+
 PatchLinkProcessor::PatchLinkProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput ("Input",  juce::AudioChannelSet::stereo(), true)
@@ -87,7 +152,15 @@ std::vector<PatchLinkProcessor::LoadedNode> PatchLinkProcessor::getLoadedNodes()
         if (n == nullptr) continue;
         LoadedNode ln;
         ln.id = n->nodeID;
-        if (auto* inst = dynamic_cast<juce::AudioPluginInstance*>(n->getProcessor()))
+        if (auto* flp = dynamic_cast<FlNativePlaceholderProcessor*>(n->getProcessor()))
+        {
+            ln.isFlNative = true;
+            ln.desc.name = flp->displayName;
+            ln.desc.manufacturerName = "Image-Line";
+            ln.desc.pluginFormatName = "FLNative";
+            ln.desc.fileOrIdentifier = flp->flPluginName;
+        }
+        else if (auto* inst = dynamic_cast<juce::AudioPluginInstance*>(n->getProcessor()))
             ln.desc = inst->getPluginDescription();
         ln.x = n->properties.getWithDefault("x", 60);
         ln.y = n->properties.getWithDefault("y", 60);
@@ -96,6 +169,26 @@ std::vector<PatchLinkProcessor::LoadedNode> PatchLinkProcessor::getLoadedNodes()
         out.push_back(ln);
     }
     return out;
+}
+
+bool PatchLinkProcessor::isFlNativeNode(juce::AudioProcessorGraph::NodeID id) const
+{
+    if (auto* n = graph.getNodeForId(id))
+        return dynamic_cast<FlNativePlaceholderProcessor*>(n->getProcessor()) != nullptr;
+    return false;
+}
+
+juce::StringArray PatchLinkProcessor::getLoadedFlNativeNames() const
+{
+    juce::StringArray names;
+    for (auto id : getOrderedNodeIds())
+    {
+        if (auto* n = graph.getNodeForId(id))
+            if (auto* flp = dynamic_cast<FlNativePlaceholderProcessor*>(n->getProcessor()))
+                if (flp->displayName.isNotEmpty())
+                    names.add(flp->displayName);
+    }
+    return names;
 }
 
 static void configureMainBusesOnly(juce::AudioPluginInstance& inst)
@@ -322,15 +415,40 @@ juce::var PatchLinkProcessor::graphToVar()
         auto* n = graph.getNodeForId(id);
         if (n == nullptr) continue;
         auto* proc = n->getProcessor();
+        const int nx = (int)n->properties.getWithDefault("x", 60);
+        const int ny = (int)n->properties.getWithDefault("y", 60);
+        const int norder = (int)n->properties.getWithDefault("order", 0);
+        const bool nbypass = n->isBypassed();
+
+        if (auto* flp = dynamic_cast<FlNativePlaceholderProcessor*>(proc))
+        {
+            juce::PluginDescription flDesc;
+            flDesc.name = flp->displayName;
+            flDesc.manufacturerName = "Image-Line";
+            flDesc.pluginFormatName = "FLNative";
+            flDesc.fileOrIdentifier = flp->flPluginName;
+            auto nodeVar = chainformat::makeNodeVar(flDesc, flp->rawStateBase64, (int)n->nodeID.uid, nx, ny, nbypass);
+            if (auto* no = nodeVar.getDynamicObject())
+            {
+                no->setProperty("order", norder);
+                if (auto* ids = no->getProperty("ids").getDynamicObject())
+                {
+                    ids->setProperty("identifier", "FLNative-" + flp->flPluginName);
+                    ids->setProperty("flPluginName", flp->flPluginName);
+                    if (flp->flD4Base64.isNotEmpty())
+                        ids->setProperty("flD4Base64", flp->flD4Base64);
+                }
+            }
+            jnodes.add(nodeVar);
+            continue;
+        }
+
         juce::PluginDescription desc;
         if (auto* inst = dynamic_cast<juce::AudioPluginInstance*>(proc))
             desc = inst->getPluginDescription();
         auto nodeVar = chainformat::makeNodeVar(desc, patchlink::stateToBase64(proc),
-                                                (int)n->nodeID.uid,
-                                                (int)n->properties.getWithDefault("x", 60),
-                                                (int)n->properties.getWithDefault("y", 60),
-                                                n->isBypassed());
-        nodeVar.getDynamicObject()->setProperty("order", (int)n->properties.getWithDefault("order", 0));
+                                                (int)n->nodeID.uid, nx, ny, nbypass);
+        nodeVar.getDynamicObject()->setProperty("order", norder);
         jnodes.add(nodeVar);
     }
     root->setProperty("nodes", jnodes);
@@ -373,6 +491,9 @@ struct PatchLoadState
         int oldUid = 0, x = 60, y = 60;
         bool bypass = false;
         int order = 0;
+        bool isFlNative = false;
+        juce::String flPluginName;
+        juce::String flD4Base64;
     };
     std::vector<NodeSpec> nodes;
     std::vector<std::tuple<int,int,int,int>> wires; // src, srcCh, dst, dstCh (old uids; 1=in, 2=out)
@@ -615,6 +736,8 @@ void PatchLinkProcessor::loadFromVarAsync(const juce::var& root,
                 spec.desc.version = ids->getProperty("version").toString();
                 spec.desc.pluginFormatName = ids->getProperty("format").toString();
                 spec.desc.fileOrIdentifier = ids->getProperty("fileOrId").toString();
+                spec.flPluginName = ids->getProperty("flPluginName").toString();
+                spec.flD4Base64 = ids->getProperty("flD4Base64").toString();
                 identifier = ids->getProperty("identifier").toString();
                 const auto uidVar = ids->getProperty("uniqueId");
                 if (!uidVar.isVoid()) uniqueId = static_cast<int>(uidVar);
@@ -627,12 +750,26 @@ void PatchLinkProcessor::loadFromVarAsync(const juce::var& root,
                 spec.desc.pluginFormatName = no->getProperty("format").toString();
                 spec.desc.fileOrIdentifier = no->getProperty("fileOrId").toString();
             }
-            // resolve against the scanned list (tolerates version drift)
-            juce::PluginDescription resolvedDesc;
-            if (resolvePluginDescription(uniqueId, identifier, spec.desc.fileOrIdentifier,
-                                         spec.desc.name, spec.desc.pluginFormatName, {}, resolvedDesc))
+
+            if (spec.desc.pluginFormatName.equalsIgnoreCase("FLNative"))
             {
-                spec.desc = resolvedDesc;
+                spec.isFlNative = true;
+                if (spec.flPluginName.isEmpty())
+                    spec.flPluginName = spec.desc.name.isNotEmpty() ? spec.desc.name : spec.desc.fileOrIdentifier;
+                if (spec.desc.name.isEmpty())
+                    spec.desc.name = spec.flPluginName;
+                if (spec.desc.manufacturerName.isEmpty())
+                    spec.desc.manufacturerName = "Image-Line";
+            }
+            else
+            {
+                // resolve against the scanned list (tolerates version drift)
+                juce::PluginDescription resolvedDesc;
+                if (resolvePluginDescription(uniqueId, identifier, spec.desc.fileOrIdentifier,
+                                             spec.desc.name, spec.desc.pluginFormatName, {}, resolvedDesc))
+                {
+                    spec.desc = resolvedDesc;
+                }
             }
             spec.stateB64 = no->getProperty("stateBase64").toString();
             spec.oldUid = (int)no->getProperty("uid");
@@ -673,6 +810,26 @@ void PatchLinkProcessor::loadFromVarAsync(const juce::var& root,
             return;
         }
         auto spec = state->nodes[state->index++];
+        if (spec.isFlNative)
+        {
+            self->graph.suspendProcessing(true);
+            auto flProc = std::make_unique<FlNativePlaceholderProcessor>(
+                spec.desc.name, spec.flPluginName, spec.flD4Base64, spec.stateB64);
+            auto node = self->graph.addNode(std::move(flProc),
+                                            juce::AudioProcessorGraph::NodeID(self->nextUid++));
+            if (node != nullptr)
+            {
+                node->properties.set("x", spec.x);
+                node->properties.set("y", spec.y);
+                node->properties.set("order", spec.order);
+                self->nextOrder = juce::jmax(self->nextOrder, spec.order + 1);
+                node->setBypassed(spec.bypass);
+                state->uidMap[spec.oldUid] = node->nodeID;
+            }
+            self->graph.suspendProcessing(false);
+            (*next)();
+            return;
+        }
         self->formatManager.createPluginInstanceAsync(
             spec.desc, self->getSampleRate() > 0 ? self->getSampleRate() : 44100.0,
             self->getBlockSize() > 0 ? self->getBlockSize() : 512,
@@ -766,6 +923,27 @@ void PatchLinkProcessor::importParsedFstAsync(const flstudio::ParsedFst& parsed,
         auto displayName = entry.slotName.isNotEmpty() ? entry.slotName : entry.pluginName;
         if (displayName.isEmpty())
             displayName = entry.fuidHex.isNotEmpty() ? ("VST3 " + entry.fuidHex.substring(0, 8)) : "VST3 Plugin";
+
+        if (entry.isFlNative)
+        {
+            graph.suspendProcessing(true);
+            auto flProc = std::make_unique<FlNativePlaceholderProcessor>(
+                displayName, entry.pluginName, entry.flD4Base64, entry.stateBase64);
+            auto node = graph.addNode(std::move(flProc), juce::AudioProcessorGraph::NodeID(nextUid++));
+            if (node != nullptr)
+            {
+                node->properties.set("x", dropX);
+                node->properties.set("y", dropY);
+                node->properties.set("order", nextOrder++);
+                node->setBypassed(entry.bypass);
+                if (autoConnectSerial) rebuildSerialIfNeeded();
+            }
+            graph.suspendProcessing(false);
+            sendChangeMessage();
+            if (done) done(false, node != nullptr ? 1 : 0, {}, node != nullptr ? juce::String{} : juce::String("addNode failed"));
+            return;
+        }
+
         juce::PluginDescription desc;
 
         if (entry.isVst2)
@@ -817,7 +995,14 @@ void PatchLinkProcessor::importParsedFstAsync(const flstudio::ParsedFst& parsed,
             displayName = entry.fuidHex.isNotEmpty() ? ("VST3 " + entry.fuidHex.substring(0, 8)) : ("VST3 Plugin " + juce::String(idx + 1));
         juce::PluginDescription desc;
 
-        if (entry.isVst2)
+        if (entry.isFlNative)
+        {
+            desc.name = displayName;
+            desc.manufacturerName = "Image-Line";
+            desc.pluginFormatName = "FLNative";
+            desc.fileOrIdentifier = entry.pluginName;
+        }
+        else if (entry.isVst2)
         {
             if (resolvePluginDescription(0, {}, {}, entry.pluginName, "VST3", entry.slotName, desc))
             {
@@ -847,17 +1032,21 @@ void PatchLinkProcessor::importParsedFstAsync(const flstudio::ParsedFst& parsed,
         {
             nvObj->setProperty("order", idx);
             if (auto* ids = nvObj->getProperty("ids").getDynamicObject())
-        {
-            if (desc.uniqueId != 0)
-                ids->setProperty("uniqueId", desc.uniqueId);
-            if (entry.tuidHex.isNotEmpty())
-                ids->setProperty("tuidHex", entry.tuidHex);
-            if (entry.fuidHex.isNotEmpty())
-                ids->setProperty("fuidHex", entry.fuidHex);
-            if (entry.reaperHash != 0)
-                ids->setProperty("reaperHash", static_cast<juce::int64>(entry.reaperHash));
+            {
+                if (entry.isFlNative)
+                    ids->setProperty("identifier", "FLNative-" + entry.pluginName);
+                if (desc.uniqueId != 0)
+                    ids->setProperty("uniqueId", desc.uniqueId);
+                if (entry.tuidHex.isNotEmpty())
+                    ids->setProperty("tuidHex", entry.tuidHex);
+                if (entry.fuidHex.isNotEmpty())
+                    ids->setProperty("fuidHex", entry.fuidHex);
+                if (entry.reaperHash != 0)
+                    ids->setProperty("reaperHash", static_cast<juce::int64>(entry.reaperHash));
                 if (entry.pluginName.isNotEmpty())
                     ids->setProperty("flPluginName", entry.pluginName);
+                if (entry.flD4Base64.isNotEmpty())
+                    ids->setProperty("flD4Base64", entry.flD4Base64);
             }
         }
         jnodes.add(nodeVar);
